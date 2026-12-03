@@ -1,15 +1,13 @@
 """
 Route-level tests for:
   GET  /brokerage-import
-  POST /api/brokerage-import/preview      (one or more files; starts background job, returns job_id)
-  GET  /api/brokerage-import/preview/<id> (poll for result)
-  POST /api/brokerage-import/commit       ({job_id, mapping, month})
+  POST /api/brokerage-import/preview  (one or more files -> detected accounts)
+  POST /api/brokerage-import/commit   (same files + mapping + month)
 """
 import io
-import time
+import json
 from unittest.mock import patch
 
-from app.brokerage_import import ImportJobStore
 from app.models import Holding, AccountSnapshot, CalculatedMetric, ImportLog
 from app import db as _db
 
@@ -27,37 +25,31 @@ FIDELITY_IRA_CSV = (
     "Rollover IRA,X99994321,FXAIX,FIDELITY 500 INDEX FUND,20,200.00,4000.00\n"
 ).encode('utf-8')
 
+ONE_FILE = ((FIDELITY_CSV, 'positions.csv'),)
+TWO_FILES = ((FIDELITY_CSV, 'a.csv'), (FIDELITY_IRA_CSV, 'b.csv'))
 
-def _post_files(client, files):
+
+def _post(client, path, files, extra=None):
     data = {'files': [(io.BytesIO(content), name) for content, name in files]}
-    return client.post('/api/brokerage-import/preview', data=data, content_type='multipart/form-data')
+    data.update(extra or {})
+    return client.post(path, data=data, content_type='multipart/form-data')
 
 
-def _wait(client, job_id):
-    for _ in range(50):  # up to 5 seconds
-        status = client.get(f'/api/brokerage-import/preview/{job_id}').get_json()
-        if status['status'] != 'pending':
-            return status
-        time.sleep(0.1)
-    raise TimeoutError('Preview job did not complete in time')
-
-
-def _preview(client, files=((FIDELITY_CSV, 'positions.csv'),)):
-    """POST the files, poll until done; returns (job_id, final poll body)."""
-    r = _post_files(client, files)
+def _preview(client, files=ONE_FILE):
+    r = _post(client, '/api/brokerage-import/preview', files)
     assert r.status_code == 200
-    job_id = r.get_json()['job_id']
-    return job_id, _wait(client, job_id)
+    return r.get_json()
 
 
-def _commit(client, job_id, mapping, month='2026-07'):
-    return client.post('/api/brokerage-import/commit', json={'job_id': job_id, 'mapping': mapping, 'month': month})
+def _keys(client, files=ONE_FILE):
+    return [a['key'] for a in _preview(client, files)['accounts']]
 
 
-def _previewed(client, files=((FIDELITY_CSV, 'positions.csv'),)):
-    """(job_id, [account keys]) for a finished preview."""
-    job_id, status = _preview(client, files)
-    return job_id, [a['key'] for a in status['result']['accounts']]
+def _commit(client, mapping, files=ONE_FILE, month='2026-07'):
+    extra = {'mapping': mapping if isinstance(mapping, str) else json.dumps(mapping)}
+    if month is not None:
+        extra['month'] = month
+    return _post(client, '/api/brokerage-import/commit', files, extra)
 
 
 class TestBrokerageImportPage:
@@ -70,73 +62,52 @@ class TestBrokerageImportPage:
 
 class TestPreview:
     def test_no_file_returns_400(self, client, db):
-        r = client.post('/api/brokerage-import/preview')
-        assert r.status_code == 400
+        assert client.post('/api/brokerage-import/preview').status_code == 400
 
     def test_unsupported_extension_returns_400(self, client, db):
-        r = _post_files(client, [(FIDELITY_CSV, 'positions.csv'), (b'hello', 'notes.txt')])
+        r = _post(client, '/api/brokerage-import/preview', [(FIDELITY_CSV, 'positions.csv'), (b'hello', 'notes.txt')])
         assert r.status_code == 400
         assert 'notes.txt' in r.get_json()['error']
 
     def test_too_many_files_returns_400(self, client, db):
-        r = _post_files(client, [(FIDELITY_CSV, f'p{i}.csv') for i in range(21)])
+        r = _post(client, '/api/brokerage-import/preview', [(FIDELITY_CSV, f'p{i}.csv') for i in range(21)])
         assert r.status_code == 400
+
+    def test_oversized_request_rejected(self, client, db, app):
+        big = b'x' * (app.config['MAX_CONTENT_LENGTH'] + 1)
+        assert _post(client, '/api/brokerage-import/preview', [(big, 'huge.pdf')]).status_code == 413
 
     def test_single_file_field_still_accepted(self, client, db):
         r = client.post('/api/brokerage-import/preview', content_type='multipart/form-data',
                         data={'file': (io.BytesIO(FIDELITY_CSV), 'positions.csv')})
         assert r.status_code == 200
-        assert _wait(client, r.get_json()['job_id'])['status'] == 'done'
-
-    def test_post_returns_job_id_immediately(self, client, db):
-        r = _post_files(client, [(FIDELITY_CSV, 'positions.csv')])
-        assert r.status_code == 200
-        body = r.get_json()
-        assert body['job_id']
-        assert body['status'] == 'pending'
-
-    def test_poll_unknown_job_returns_404(self, client, db):
-        assert client.get('/api/brokerage-import/preview/' + '0' * 32).status_code == 404
-
-    def test_poll_malformed_job_id_returns_404(self, client, db):
-        assert client.get('/api/brokerage-import/preview/..%2F..%2Fsecret').status_code == 404
-
-    def test_job_state_is_on_disk_for_other_workers(self, client, db, app):
-        # The bug behind "could not check processing status": polls landing on another
-        # worker process found nothing. Any store over the same directory must see the job.
-        job_id, _ = _preview(client)
-        other_worker = ImportJobStore(app.config['IMPORT_JOB_DIR'])
-        assert other_worker.get(job_id)['status'] == 'done'
+        assert len(r.get_json()['accounts']) == 1
 
     def test_valid_csv_parses_to_expected_shape(self, client, db):
-        _, status = _preview(client)
-        assert status['status'] == 'done'
-        body = status['result']
+        body = _preview(client)
         assert body['files'][0]['institution'] == 'fidelity'
         assert len(body['accounts']) == 1
         assert {p['ticker'] for p in body['accounts'][0]['positions']} == {'VTI'}
         assert body['accounts'][0]['filename'] == 'positions.csv'
 
     def test_multiple_files_each_account_gets_its_own_row(self, client, db):
-        _, status = _preview(client, [(FIDELITY_CSV, 'individual.csv'), (FIDELITY_IRA_CSV, 'ira.csv')])
-        accounts = status['result']['accounts']
-        assert [a['account_name'] for a in accounts] == ['Individual', 'Rollover IRA']
-        assert len({a['key'] for a in accounts}) == 2
-        assert len(status['result']['files']) == 2
+        body = _preview(client, TWO_FILES)
+        assert [a['account_name'] for a in body['accounts']] == ['Individual', 'Rollover IRA']
+        assert len({a['key'] for a in body['accounts']}) == 2
+        assert len(body['files']) == 2
 
     def test_unparseable_file_reports_error_per_file(self, client, db):
-        _, status = _preview(client, [(b'not,a,recognizable,export\nfoo,bar,baz,qux', 'junk.csv'),
-                                      (FIDELITY_CSV, 'positions.csv')])
-        files = status['result']['files']
-        assert files[0]['errors']
-        assert not files[1]['errors']
-        assert len(status['result']['accounts']) == 1
+        body = _preview(client, [(b'not,a,recognizable,export\nfoo,bar,baz,qux', 'junk.csv'),
+                                 (FIDELITY_CSV, 'positions.csv')])
+        assert body['files'][0]['errors']
+        assert not body['files'][1]['errors']
+        assert len(body['accounts']) == 1
 
-    def test_parse_crash_reports_error_status(self, client, db):
-        with patch('app.routes.brokerage_import.parse_upload', side_effect=RuntimeError('boom')):
-            _, status = _preview(client)
-        assert status['status'] == 'error'
-        assert 'boom' in status['errors'][0]
+    def test_preview_crash_returns_500_json(self, client, db):
+        with patch('app.routes.brokerage_import.build_preview', side_effect=RuntimeError('boom')):
+            r = _post(client, '/api/brokerage-import/preview', ONE_FILE)
+        assert r.status_code == 500
+        assert 'boom' in r.get_json()['error']
 
     def test_preview_does_not_write_holdings(self, client, db):
         make_investment_account(db.session, name='Fidelity Brokerage')
@@ -145,51 +116,50 @@ class TestPreview:
 
 
 class TestCommit:
-    def test_missing_job_id_returns_400(self, client, db):
-        r = client.post('/api/brokerage-import/commit', json={'mapping': {}, 'month': '2026-07'})
+    def test_missing_files_returns_400(self, client, db):
+        r = client.post('/api/brokerage-import/commit', data={'month': '2026-07', 'mapping': '{}'})
         assert r.status_code == 400
 
     def test_missing_month_returns_400(self, client, db):
-        job_id, _ = _previewed(client)
-        r = client.post('/api/brokerage-import/commit', json={'job_id': job_id, 'mapping': {}})
-        assert r.status_code == 400
+        keys = _keys(client)
+        assert _commit(client, {keys[0]: None}, month=None).status_code == 400
 
     def test_malformed_mapping_returns_400(self, client, db):
-        job_id, keys = _previewed(client)
-        assert _commit(client, job_id, 'not-a-dict').status_code == 400
-        assert _commit(client, job_id, {keys[0]: 'abc'}).status_code == 400
-
-    def test_unknown_job_returns_404(self, client, db):
-        assert _commit(client, '0' * 32, {}).status_code == 404
+        keys = _keys(client)
+        assert _commit(client, 'not-json').status_code == 400
+        assert _commit(client, '[1, 2]').status_code == 400
+        assert _commit(client, {keys[0]: 'abc'}).status_code == 400
 
     def test_mapping_references_nonexistent_account_returns_400(self, client, db):
-        job_id, keys = _previewed(client)
-        assert _commit(client, job_id, {keys[0]: 99999}).status_code == 400
+        keys = _keys(client)
+        assert _commit(client, {keys[0]: 99999}).status_code == 400
 
     def test_mapping_references_non_investment_account_returns_400(self, client, db):
         cash_acct = make_investment_account(db.session, name='Checking')
         cash_acct.category = 'checking'
         _db.session.commit()
-        job_id, keys = _previewed(client)
-        assert _commit(client, job_id, {keys[0]: cash_acct.id}).status_code == 400
+        keys = _keys(client)
+        assert _commit(client, {keys[0]: cash_acct.id}).status_code == 400
 
-    def test_mapping_key_not_in_preview_returns_400(self, client, db):
-        acct = make_investment_account(db.session, name='Fidelity Brokerage')
-        job_id, keys = _previewed(client)
-        assert _commit(client, job_id, {keys[0]: acct.id, '9|bogus': None}).status_code == 400
+    def test_files_changed_since_preview_returns_400(self, client, db):
+        acct = make_investment_account(db.session, name='Fidelity IRA')
+        ira_key = _keys(client, TWO_FILES)[1]
+        r = _commit(client, {ira_key: acct.id}, files=ONE_FILE)  # IRA file no longer sent
+        assert r.status_code == 400
+        assert Holding.query.count() == 0
 
     def test_same_ledger_account_for_two_statement_accounts_returns_400(self, client, db):
         acct = make_investment_account(db.session, name='Fidelity Brokerage')
-        job_id, keys = _previewed(client, [(FIDELITY_CSV, 'a.csv'), (FIDELITY_IRA_CSV, 'b.csv')])
-        r = _commit(client, job_id, {keys[0]: acct.id, keys[1]: acct.id})
+        keys = _keys(client, TWO_FILES)
+        r = _commit(client, {keys[0]: acct.id, keys[1]: acct.id}, files=TWO_FILES)
         assert r.status_code == 400
         assert 'more than one' in r.get_json()['errors'][0]
         assert Holding.query.count() == 0
 
     def test_full_success_creates_holdings_and_snapshot(self, client, db):
         acct = make_investment_account(db.session, name='Fidelity Brokerage')
-        job_id, keys = _previewed(client)
-        r = _commit(client, job_id, {keys[0]: acct.id})
+        keys = _keys(client)
+        r = _commit(client, {keys[0]: acct.id})
         assert r.status_code == 200
         body = r.get_json()
         assert body['success'] is True
@@ -204,8 +174,8 @@ class TestCommit:
     def test_multi_file_commit_updates_every_mapped_account(self, client, db):
         brokerage = make_investment_account(db.session, name='Fidelity Brokerage')
         ira = make_investment_account(db.session, name='Fidelity IRA')
-        job_id, keys = _previewed(client, [(FIDELITY_CSV, 'a.csv'), (FIDELITY_IRA_CSV, 'b.csv')])
-        r = _commit(client, job_id, {keys[0]: brokerage.id, keys[1]: ira.id})
+        keys = _keys(client, TWO_FILES)
+        r = _commit(client, {keys[0]: brokerage.id, keys[1]: ira.id}, files=TWO_FILES)
         assert r.status_code == 200
         assert r.get_json()['accounts_updated'] == 2
         assert Holding.query.filter_by(account_id=brokerage.id, ticker='VTI').count() == 1
@@ -214,29 +184,21 @@ class TestCommit:
 
     def test_skipped_statement_account_is_not_written(self, client, db):
         ira = make_investment_account(db.session, name='Fidelity IRA')
-        job_id, keys = _previewed(client, [(FIDELITY_CSV, 'a.csv'), (FIDELITY_IRA_CSV, 'b.csv')])
-        r = _commit(client, job_id, {keys[0]: None, keys[1]: ira.id})
+        keys = _keys(client, TWO_FILES)
+        r = _commit(client, {keys[0]: None, keys[1]: ira.id}, files=TWO_FILES)
         assert r.status_code == 200
         assert {h.ticker for h in Holding.query.all()} == {'FXAIX'}
 
-    def test_preview_is_consumed_by_successful_commit(self, client, db):
-        acct = make_investment_account(db.session, name='Fidelity Brokerage')
-        job_id, keys = _previewed(client)
-        assert _commit(client, job_id, {keys[0]: acct.id}).status_code == 200
-        assert _commit(client, job_id, {keys[0]: acct.id}).status_code == 404
-
     def test_full_success_triggers_metrics_recalculation(self, client, db):
         acct = make_investment_account(db.session, name='Fidelity Brokerage')
-        job_id, keys = _previewed(client)
-        _commit(client, job_id, {keys[0]: acct.id})
+        _commit(client, {_keys(client)[0]: acct.id})
         metric = CalculatedMetric.query.filter_by(metric_date=__import__('datetime').date(2026, 7, 1)).first()
         assert metric is not None
         assert metric.total_assets is not None
 
     def test_full_success_writes_import_log(self, client, db):
         acct = make_investment_account(db.session, name='Fidelity Brokerage')
-        job_id, keys = _previewed(client)
-        _commit(client, job_id, {keys[0]: acct.id})
+        _commit(client, {_keys(client)[0]: acct.id})
         log = ImportLog.query.order_by(ImportLog.id.desc()).first()
         assert log.status in ('success', 'partial')
         assert log.file_name == 'positions.csv'
@@ -247,8 +209,7 @@ class TestCommit:
         holding.is_active = False
         _db.session.commit()
 
-        job_id, keys = _previewed(client)
-        _commit(client, job_id, {keys[0]: acct.id})
+        _commit(client, {_keys(client)[0]: acct.id})
 
         holdings = Holding.query.filter_by(account_id=acct.id, ticker='VTI').all()
         assert len(holdings) == 1
@@ -259,16 +220,14 @@ class TestCommit:
         acct = make_investment_account(db.session, name='Fidelity Brokerage')
         stale_holding = make_holding(db.session, acct.id, ticker='OLDFUND', shares=5, price=10)
 
-        job_id, keys = _previewed(client)
-        _commit(client, job_id, {keys[0]: acct.id})
+        _commit(client, {_keys(client)[0]: acct.id})
 
         _db.session.refresh(stale_holding)
         assert stale_holding.is_active is False
 
     def test_ai_disabled_still_creates_holding_without_classification(self, client, db):
         acct = make_investment_account(db.session, name='Fidelity Brokerage')
-        job_id, keys = _previewed(client)
-        body = _commit(client, job_id, {keys[0]: acct.id}).get_json()
+        body = _commit(client, {_keys(client)[0]: acct.id}).get_json()
         assert body['success'] is True
         assert body['classified'] == 0
         assert body['classification_skipped'] == 1
@@ -276,14 +235,13 @@ class TestCommit:
 
     def test_nothing_mapped_returns_400(self, client, db):
         make_investment_account(db.session, name='Fidelity Brokerage')
-        job_id, keys = _previewed(client)
-        assert _commit(client, job_id, {keys[0]: None}).status_code == 400
+        assert _commit(client, {_keys(client)[0]: None}).status_code == 400
 
-    def test_db_failure_rolls_back_returns_500_and_keeps_preview(self, client, db):
+    def test_db_failure_rolls_back_returns_500_and_retry_works(self, client, db):
         acct = make_investment_account(db.session, name='Fidelity Brokerage')
-        job_id, keys = _previewed(client)
+        keys = _keys(client)
         with patch.object(_db.session, 'commit', side_effect=Exception('boom')):
-            r = _commit(client, job_id, {keys[0]: acct.id})
+            r = _commit(client, {keys[0]: acct.id})
         assert r.status_code == 500
         assert Holding.query.count() == 0
-        assert _commit(client, job_id, {keys[0]: acct.id}).status_code == 200  # retry works
+        assert _commit(client, {keys[0]: acct.id}).status_code == 200

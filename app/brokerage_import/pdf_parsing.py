@@ -74,55 +74,21 @@ def _find_pdf_start(file_bytes: bytes) -> bytes:
     return file_bytes[idx:]
 
 
-def _pages_pdfplumber(pdfplumber, file_bytes: bytes) -> list[_Page]:
+def _load_pages(file_bytes: bytes) -> list[_Page]:
+    # Imported here so workers that never parse a PDF don't carry pdfplumber's memory.
+    import pdfplumber
+
     pages = []
-    with pdfplumber.open(io.BytesIO(file_bytes)) as pdf:
+    with pdfplumber.open(io.BytesIO(_find_pdf_start(file_bytes))) as pdf:
         for i, page in enumerate(pdf.pages):
+            # Non-upright words are rotated margin text (Fidelity's vertical envelope id).
             words = [Word(w['text'], w['x0'], w['x1'], w['top'])
                      for w in page.extract_words(x_tolerance=_WORD_X_TOLERANCE) if w.get('upright', True)]
             pages.append(_Page(i, cluster_lines(words, i, page.width)))
+            # Keep only our compact lines: pdfplumber otherwise caches every char object
+            # of every page until the file closes (512 MB host).
+            page.close()
     return pages
-
-
-def _pages_pdfminer(file_bytes: bytes) -> list[_Page]:
-    """Fallback for platforms where pdfplumber's pypdfium2 can't be built (armv6l Raspberry Pi)."""
-    from pdfminer.high_level import extract_pages
-    from pdfminer.layout import LTChar, LTTextBoxHorizontal, LTTextLine
-
-    pages = []
-    for i, layout in enumerate(extract_pages(io.BytesIO(file_bytes))):
-        words: list[Word] = []
-        for box in layout:
-            if not isinstance(box, LTTextBoxHorizontal):
-                continue
-            for line in box:
-                if not isinstance(line, LTTextLine):
-                    continue
-                top = layout.height - line.y1  # pdfminer is bottom-up
-                buf, x0, x1 = [], None, None
-                # Inter-word gaps arrive as LTAnno (not LTChar) spaces: both kinds split words.
-                for item in list(line) + [None]:
-                    ch = item.get_text() if item is not None else ' '
-                    if isinstance(item, LTChar) and not item.upright:
-                        continue  # rotated margin text (e.g. Fidelity's vertical envelope id)
-                    if isinstance(item, LTChar) and ch.strip():
-                        x0 = item.x0 if x0 is None else x0
-                        x1 = item.x1
-                        buf.append(ch)
-                    elif not ch.strip() and buf:
-                        words.append(Word(''.join(buf), x0, x1, top))
-                        buf, x0, x1 = [], None, None
-        pages.append(_Page(i, cluster_lines(words, i, layout.width)))
-    return pages
-
-
-def _load_pages(file_bytes: bytes) -> list[_Page]:
-    cleaned = _find_pdf_start(file_bytes)
-    try:
-        import pdfplumber
-    except ImportError:
-        return _pages_pdfminer(cleaned)
-    return _pages_pdfplumber(pdfplumber, cleaned)
 
 
 # ---------------------------------------------------------------------------

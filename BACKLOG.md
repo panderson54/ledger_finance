@@ -51,7 +51,7 @@ Features confirmed shipped by code and template review.
 - **Settings page** — recurring entries management, AI classification toggle/API key, snapshot timing (start/end of month), ticker classification cache management (`settings.html`)
 - **Database migrations** — 9 versioned Flask-Migrate migrations
 - **Docker deployment** — `docker-compose.yml` with `restart: unless-stopped`, `SECRET_KEY` from env, persistent volume mounts
-- **Raspberry Pi deployment** — Gunicorn + Nginx + systemd setup (documented in README)
+- **Render deployment** — 512 MB instance, uvicorn with 2 workers, SQLite on a persistent disk (documented in README)
 - **Demo seed script** — `scripts/seed_demo.py` for realistic demo data; `scripts/backup_db.py` for DB backup
 
 ---
@@ -104,6 +104,7 @@ Estimated total: ~8-10 hours.
 ### PR-08 — Add security headers and rate limiting to Nginx config in README (**Security / High**)
 **Rationale:** The example Nginx config has no `X-Frame-Options`, `X-Content-Type-Options`, or `limit_req` directives. Clickjacking and request flooding are unaddressed.
 **Fix:** Add 4 security headers and `limit_req_zone` / `limit_req` to the Nginx server block in README.
+**Update (Dec 2026):** No Nginx on Render; security headers would have to come from Flask (an `after_request` hook) instead.
 **Effort:** 30 min
 
 ### PR-09 — Enable SQLite WAL mode (**Security / Medium**)

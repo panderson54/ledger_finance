@@ -1,5 +1,27 @@
 # Ledger — Claude Instructions
 
+## Hosting: Render, 512 MB — design every change for it
+
+Production runs on Render's **512 MB** instance: `uvicorn asgi:app --workers 2`, SQLite
+on a persistent disk under `data/`. Measured Dec 2026: ~157 MB per idle worker plus a
+24 MB supervisor (~340 MB at rest); previewing four statement PDFs peaks at ~185 MB
+per worker. Only ~120 MB of headroom remains, so:
+
+- **Never add a third worker**, and treat any new always-loaded dependency as a cost
+  to justify. Import heavy libraries (pandas, yfinance, pdfplumber, plotly) inside
+  the function that needs them, never at module level in code every request loads.
+- **Workers are separate processes.** Nothing kept in process memory (dicts, caches,
+  job tables) is visible to the other worker, so the next request may not see it.
+  Keep requests stateless, or keep shared state in the database.
+- Process large inputs incrementally and drop what you don't need (e.g. pdfplumber
+  `page.close()` after each page) instead of holding whole documents in memory.
+- Request bodies are capped at 50 MB (`MAX_CONTENT_LENGTH` in `app/__init__.py`).
+- Requests can run for minutes on Render, so do slow work (a few seconds) inline.
+  Don't add background threads plus polling to dodge timeouts: that pattern was a
+  Raspberry Pi workaround and caused a cross-worker bug.
+- To check a change's memory, run the app as production does (uvicorn, 2 workers)
+  and compare each worker's `VmHWM` in `/proc/<pid>/status` before and after.
+
 ## Architecture & Code Quality Principles
 
 These rules apply to all new code and modifications in this codebase.
@@ -33,6 +55,12 @@ app/
     holdings.py, allocation.py, projections.py, income.py,
     import_export.py, settings.py, visualizations.py, auth.py,
     agent.py            # Bearer-token agent endpoints (/agent/whoami)
+  brokerage_import/           # Statement/positions import (one or many files per import)
+    pdf_tables.py             #   Pure layout engine: words -> lines -> header-anchored tables
+    pdf_parsing.py            #   Per-institution PDF parsers (Fidelity, Schwab, Wealthfront)
+    column_map.py             #   Per-institution header labels, holdings regions, cash rules
+    matching.py               #   Suggest a Ledger account for each detected account
+    service.py                #   Preview + commit (the only DB-writing module here)
   classification_service.py  # Ticker classification via Claude
   dividend_service.py         # Dividend data via Claude
   price_service.py            # yfinance price fetching

@@ -5,7 +5,7 @@ Produces the same file as Settings → Export Database, without going through th
 web UI (and so without needing Google sign-in or HTTPS). Import the file on the
 new instance via Settings → Import & Replace.
 
-Usage (on the machine hosting the database, e.g. the Raspberry Pi):
+Usage (on the machine hosting the database, e.g. a Render shell):
     source venv/bin/activate
     python scripts/export_db.py                 # writes ./ledger_backup_<timestamp>.json
     python scripts/export_db.py -o backup.json

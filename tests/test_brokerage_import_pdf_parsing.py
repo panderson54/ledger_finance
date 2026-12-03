@@ -6,11 +6,8 @@ Fixtures are fabricated with reportlab to mirror the layouts of real Fidelity
 single-account Rollover IRA report), Schwab One and Wealthfront statements:
 same section titles, header labels, right-aligned numeric columns, wrapped
 descriptions and footnote marks. Names, account numbers and amounts are made up.
-End-to-end tests run against both PDF backends (pdfplumber, and the pdfminer
-fallback used on Raspberry Pi).
 """
 import io
-import sys
 from datetime import date
 
 import pytest
@@ -68,13 +65,6 @@ def _pdf(pages, pagesize=LANDSCAPE) -> bytes:
         c.showPage()
     c.save()
     return buf.getvalue()
-
-
-@pytest.fixture(params=['pdfplumber', 'pdfminer'])
-def backend(request, monkeypatch):
-    if request.param == 'pdfminer':
-        monkeypatch.setitem(sys.modules, 'pdfplumber', None)  # import fails -> fallback
-    return request.param
 
 
 # ---------------------------------------------------------------------------
@@ -662,7 +652,7 @@ def _positions(account):
 
 class TestFidelityMultiAccount:
     @pytest.fixture
-    def result(self, backend):
+    def result(self):
         return parse_positions_pdf(_fidelity_multi_account_bytes())
 
     def test_every_account_detected_with_its_own_name(self, result):
@@ -709,7 +699,7 @@ class TestFidelityMultiAccount:
 
 
 class TestFidelitySingleAccountIra:
-    def test_fdic_core_is_cash_and_quarter_end_month(self, backend):
+    def test_fdic_core_is_cash_and_quarter_end_month(self):
         result = parse_positions_pdf(_fidelity_ira_bytes())
         assert len(result.accounts) == 1
         ira = result.accounts[0]
@@ -723,7 +713,7 @@ class TestFidelitySingleAccountIra:
 
 
 class TestFidelityWithoutAccounts:
-    def test_no_account_headers_is_an_error(self, backend):
+    def test_no_account_headers_is_an_error(self):
         p = _Page()
         p.left(31, 30, 'Fidelity Investments')
         result = parse_positions_pdf(_pdf([p]))
@@ -733,7 +723,7 @@ class TestFidelityWithoutAccounts:
 
 class TestSchwab:
     @pytest.fixture
-    def account(self, backend):
+    def account(self):
         result = parse_positions_pdf(_schwab_statement_bytes())
         assert result.institution == 'schwab'
         assert not result.errors
@@ -764,7 +754,7 @@ class TestSchwab:
 
 
 class TestSchwabBank:
-    def test_balance_only_account(self, backend):
+    def test_balance_only_account(self):
         result = parse_positions_pdf(_schwab_bank_statement_bytes())
         assert result.institution == 'schwab_bank'
         account = result.accounts[0]
@@ -776,7 +766,7 @@ class TestSchwabBank:
 
 class TestWealthfrontInvestment:
     @pytest.fixture
-    def result(self, backend):
+    def result(self):
         return parse_positions_pdf(_wealthfront_investment_bytes())
 
     def test_account_identity(self, result):
@@ -804,7 +794,7 @@ class TestWealthfrontInvestment:
 
 
 class TestWealthfrontCash:
-    def test_balance_only_joint_cash_account(self, backend):
+    def test_balance_only_joint_cash_account(self):
         result = parse_positions_pdf(_wealthfront_cash_bytes())
         account = result.accounts[0]
         assert account.balance_only is True
@@ -814,7 +804,7 @@ class TestWealthfrontCash:
 
 
 class TestParsePositionsPdfFailures:
-    def test_unrecognized_institution_warns(self, backend):
+    def test_unrecognized_institution_warns(self):
         p = _Page()
         p.left(50, 40, 'Some Other Bank Statement')
         result = parse_positions_pdf(_pdf([p]))
