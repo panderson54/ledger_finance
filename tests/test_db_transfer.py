@@ -213,7 +213,7 @@ class TestDatabaseTransferRoutes:
 class TestExportScript:
     @pytest.fixture
     def source_app(self, tmp_path, monkeypatch):
-        """A separate on-disk database, like the Pi's, that the script's own create_app() connects to."""
+        """A separate on-disk database, like the server's, that the script's own create_app() connects to."""
         from app import create_app
         monkeypatch.setenv('DATABASE_URL', f'sqlite:///{tmp_path / "finance.db"}')
         source_app = create_app()

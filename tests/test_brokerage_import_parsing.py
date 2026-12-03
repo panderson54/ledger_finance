@@ -7,10 +7,12 @@ export conventions since no real export sample was available when written.
 Verify against a real export and adjust app/brokerage_import/column_map.py
 if real column headers differ.
 """
+import pytest
+
 from app.brokerage_import.parsing import (
     sniff_institution, _locate_header_row, parse_positions_csv,
 )
-from app.brokerage_import.matching import suggest_matches
+from app.brokerage_import.matching import category_hint, suggest_matches
 from app.brokerage_import.types import ParsedAccount
 
 
@@ -151,11 +153,11 @@ class TestSuggestMatches:
     def test_schwab_bank_matches_schwab_ledger_account(self):
         # schwab_bank parsed accounts should find ledger accounts tagged 'schwab'
         parsed = [ParsedAccount(
-            key='schwab_bank:Schwab Bank Investor Checking:2648',
+            key='schwab_bank:Schwab Bank Investor Checking:0042',
             institution='schwab_bank', account_name='Schwab Bank Investor Checking',
-            account_number_last4='2648',
+            account_number_last4='0042',
         )]
-        ledger = [{'id': 5, 'name': 'Schwab Checking', 'institution': 'schwab', 'account_number': '2648'}]
+        ledger = [{'id': 5, 'name': 'Schwab Checking', 'institution': 'schwab', 'account_number': '0042'}]
         results = suggest_matches(parsed, ledger)
         assert results[0]['confidence'] == 'exact'
         assert results[0]['suggested_account_id'] == 5
@@ -166,6 +168,68 @@ class TestSuggestMatches:
             institution='schwab_bank', account_name='Schwab Bank Investor Checking',
             account_number_last4='9999',
         )]
-        ledger = [{'id': 5, 'name': 'Schwab Checking', 'institution': 'schwab', 'account_number': '2648'}]
+        ledger = [{'id': 5, 'name': 'Schwab Checking', 'institution': 'schwab', 'account_number': '0042'}]
         results = suggest_matches(parsed, ledger)
         assert results[0]['confidence'] == 'institution_only'
+
+
+class TestMultiAccountMatching:
+    """One Fidelity statement holding several accounts, mapped against several Ledger accounts."""
+
+    def _parsed(self, name, last4):
+        return ParsedAccount(key=f'fidelity:{name}:{last4}', institution='fidelity',
+                             account_name=name, account_number_last4=last4)
+
+    LEDGER = [
+        {'id': 1, 'name': 'Fidelity Brokerage', 'institution': 'Fidelity', 'account_number': None,
+         'category': 'brokerage'},
+        {'id': 2, 'name': 'Fidelity Rollover IRA', 'institution': 'Fidelity', 'account_number': None,
+         'category': 'ira'},
+        {'id': 3, 'name': 'Kid 529', 'institution': 'Fidelity', 'account_number': None, 'category': '529'},
+    ]
+
+    def test_each_statement_account_gets_the_ledger_account_of_its_type(self):
+        parsed = [self._parsed('JANE DOE - INDIVIDUAL - TOD', '1111'),
+                  self._parsed('JANE DOE - ROLLOVER IRA', '2222'),
+                  self._parsed('Jane Doe - BENEFICIARY (529)', '3333')]
+        results = suggest_matches(parsed, self.LEDGER)
+        assert [r['suggested_account_id'] for r in results] == [1, 2, 3]
+        assert {r['confidence'] for r in results} == {'institution_only'}
+
+    def test_ledger_account_never_suggested_twice(self):
+        parsed = [self._parsed('JANE DOE - INDIVIDUAL - TOD', '1111'),
+                  self._parsed('JOHN DOE - UTMA', '4444')]  # both brokerage-type, one brokerage account
+        results = suggest_matches(parsed, self.LEDGER)
+        assert [r['suggested_account_id'] for r in results] == [None, None]
+
+    def test_exact_number_match_claims_its_account_first(self):
+        ledger = [dict(self.LEDGER[0], account_number='X99-991111'), self.LEDGER[1]]
+        parsed = [self._parsed('Fidelity Account', '9999'), self._parsed('JANE DOE - INDIVIDUAL', '1111')]
+        results = suggest_matches(parsed, ledger)
+        assert results[1]['confidence'] == 'exact'
+        assert results[1]['suggested_account_id'] == 1
+        assert results[0]['suggested_account_id'] == 2  # the only one left unclaimed
+
+    def test_lone_candidate_of_conflicting_type_not_suggested(self):
+        results = suggest_matches([self._parsed('Jane Doe - BENEFICIARY (529)', '3333')], self.LEDGER[:1])
+        assert results[0]['suggested_account_id'] is None
+        assert results[0]['candidate_accounts'] == [{'id': 1, 'name': 'Fidelity Brokerage'}]
+
+    def test_empty_inputs(self):
+        assert suggest_matches([], self.LEDGER) == []
+        assert suggest_matches([self._parsed('X', '1')], [])[0]['confidence'] == 'none'
+
+
+class TestCategoryHint:
+    @pytest.mark.parametrize('name, expected', [
+        ('JANE DOE - ROTH IRA', {'roth_ira'}),
+        ('JANE DOE - ROLLOVER IRA', {'ira', 'retirement'}),
+        ('ACME 401(K) PLAN', {'401k', 'retirement'}),
+        ('Jane Doe - BENEFICIARY (529)', {'529'}),
+        ('JOHN DOE - UTMA', {'brokerage', 'investment'}),
+        ('Wealthfront Cash Account', {'cash', 'checking', 'savings'}),
+        ('Fidelity Account', set()),
+        ('', set()),
+    ])
+    def test_hints(self, name, expected):
+        assert category_hint(name) == expected

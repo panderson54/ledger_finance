@@ -32,9 +32,10 @@ class ParsedAccount:
 
 @dataclass
 class ParsedImport:
-    institution: str                    # 'fidelity' | 'schwab' | 'unknown'
+    institution: str                    # 'fidelity' | 'schwab' | 'schwab_bank' | 'wealthfront' | 'unknown'
     source_format: str                    # 'csv' | 'pdf'
     as_of_date: date | None = None
     accounts: list[ParsedAccount] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
+

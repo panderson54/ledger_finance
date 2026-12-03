@@ -44,8 +44,9 @@
           <div class="card-header">Upload File</div>
           <div class="card-body">
             <div class="mb-3">
-              <label for="brokerageFile" class="form-label">Select CSV or PDF file</label>
-              <input class="form-control" type="file" id="brokerageFile" accept=".csv,.pdf">
+              <label for="brokerageFile" class="form-label">Select one or more statements (PDF) or positions exports (CSV)</label>
+              <input class="form-control" type="file" id="brokerageFile" accept=".csv,.pdf" multiple>
+              <div class="form-text">Pick every statement for the month at once: each account they contain gets its own row to map.</div>
             </div>
             <button type="button" class="btn btn-primary" id="brokPreviewBtn">Preview</button>
             <div id="brokPreviewError" class="alert alert-danger mt-3 d-none"></div>
@@ -313,127 +314,141 @@ function histStat(value, label, color) {
   const previewCard = document.getElementById('brokPreviewCard');
   const previewBody = document.getElementById('brokPreviewBody');
 
-  let lastFile = null;
-  let _pollTimer = null;
+  // Import re-sends exactly the files that were previewed: account keys depend on them.
+  let previewedFiles = [];
 
-  function _stopPolling() {
-    if (_pollTimer !== null) { clearInterval(_pollTimer); _pollTimer = null; }
+  // Statement text (fund names, account titles) is untrusted: never inject it as HTML.
+  function esc(value) {
+    return String(value == null ? '' : value).replace(/[&<>"']/g,
+      c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
   }
 
-  function _resetBtn() {
+  function money(n) {
+    return '$' + Number(n).toLocaleString('en-US', {minimumFractionDigits: 2, maximumFractionDigits: 2});
+  }
+
+  // A login redirect, CSRF failure or proxy timeout answers with HTML, not JSON: say what happened.
+  function fetchJson(url, options) {
+    return fetch(url, options).then(r => r.text().then(text => {
+      let body = null;
+      try { body = JSON.parse(text); } catch (e) { /* not JSON */ }
+      if (body === null) {
+        const why = r.status === 401 || r.redirected ? 'your session expired — reload the page and sign in again'
+          : r.status === 400 ? 'the page is out of date — reload it and try again'
+          : r.status === 413 ? 'the files are too large together (50 MB limit) — upload fewer at a time'
+          : `the server answered ${r.status} ${r.statusText || ''}`.trim();
+        throw new Error('Could not reach Ledger: ' + why + '.');
+      }
+      return {status: r.status, ok: r.ok, body: body};
+    }), () => { throw new Error('Network error — check your connection and try again.'); });
+  }
+
+  function resetBtn() {
     previewBtn.disabled = false;
     previewBtn.textContent = 'Preview';
   }
-
-  previewBtn.addEventListener('click', function () {
-    if (!fileInput.files.length) { showError('Please select a file first.'); return; }
-    lastFile = fileInput.files[0];
-    errorEl.classList.add('d-none');
-    previewBtn.disabled = true;
-    previewBtn.textContent = 'Analyzing...';
-    _stopPolling();
-
-    const fd = new FormData();
-    fd.append('file', lastFile);
-    fetch('/api/brokerage-import/preview', { method: 'POST', body: fd })
-      .then(r => r.json())
-      .then(data => {
-        if (data.errors && data.errors.length) {
-          showError(data.errors[0]); _resetBtn(); return;
-        }
-        // PDF parsing runs in background; poll until done.
-        _pollTimer = setInterval(() => {
-          fetch('/api/brokerage-import/preview/' + data.job_id)
-            .then(r => r.json())
-            .then(job => {
-              if (job.status === 'pending') return;
-              _stopPolling(); _resetBtn();
-              if (job.status === 'error') {
-                showError((job.errors && job.errors[0]) || 'Could not process this file.');
-                return;
-              }
-              renderPreview(job.result);
-            })
-            .catch(() => { _stopPolling(); _resetBtn(); showError('Network error — could not check processing status.'); });
-        }, 3000);
-      })
-      .catch(() => { _resetBtn(); showError('Network error — could not start processing.'); });
-  });
 
   function showError(msg) {
     errorEl.textContent = msg;
     errorEl.classList.remove('d-none');
   }
 
-  function renderPreview(data) {
-    previewCard.classList.remove('d-none');
-    if (data.errors && data.errors.length) {
-      previewBody.innerHTML = '<div class="alert alert-danger mb-0">' +
-        data.errors.map(e => '<div>' + e + '</div>').join('') + '</div>';
-      return;
-    }
-    if (!data.accounts || !data.accounts.length) {
-      previewBody.innerHTML = '<p class="text-muted mb-0">No accounts could be detected in this file.</p>';
-      return;
-    }
+  function filesForm(files) {
+    const fd = new FormData();
+    files.forEach(f => fd.append('files', f));
+    return fd;
+  }
 
-    let html = '';
-    if (data.warnings && data.warnings.length)
-      html += '<div class="alert alert-warning">' +
-        data.warnings.map(w => '<div>' + w + '</div>').join('') + '</div>';
+  fileInput.addEventListener('change', () => previewCard.classList.add('d-none'));
 
-    html += `<p class="small text-muted">Institution: <strong>${data.institution}</strong>` +
-      (data.as_of_date ? ` &middot; As of: <strong>${data.as_of_date}</strong>` : '') + '</p>';
-    html += `<div class="mb-3"><label class="form-label">Month to update</label>
-      <input type="month" class="form-control" id="importMonth" style="max-width:200px" value="${data.default_month}"></div>`;
+  previewBtn.addEventListener('click', function () {
+    if (!fileInput.files.length) { showError('Please select at least one file.'); return; }
+    errorEl.classList.add('d-none');
+    previewCard.classList.add('d-none');
+    previewBtn.disabled = true;
+    previewBtn.textContent = 'Analyzing...';
+    const files = Array.from(fileInput.files);
 
-    data.accounts.forEach(acct => {
-      const badgeClass = acct.confidence === 'exact' ? 'bg-success'
-        : acct.confidence === 'institution_only' ? 'bg-warning text-dark' : 'bg-secondary';
-      const badgeText = acct.confidence === 'exact' ? 'Auto-matched'
-        : acct.confidence === 'institution_only' ? 'Likely match' : 'Please select';
+    fetchJson('/api/brokerage-import/preview', {method: 'POST', body: filesForm(files)})
+      .then(({ok, body}) => {
+        if (!ok) throw new Error(body.error || 'Could not process these files.');
+        previewedFiles = files;
+        renderPreview(body);
+      })
+      .catch(e => showError(e.message))
+      .finally(resetBtn);
+  });
 
-      let options = '<option value="">Skip this account</option>';
-      (data.investment_accounts || []).forEach(a => {
-        const sel = a.id === acct.suggested_account_id ? 'selected' : '';
-        options += `<option value="${a.id}" ${sel}>${a.name}</option>`;
-      });
+  function fileSummary(f) {
+    const problems = (f.errors || []).map(e => `<div class="text-danger">${esc(e)}</div>`).join('') +
+      (f.warnings || []).map(w => `<div class="text-warning">${esc(w)}</div>`).join('');
+    const detail = f.account_count
+      ? `${esc(f.institution)} &middot; ${f.account_count} account${f.account_count === 1 ? '' : 's'}` +
+        (f.as_of_date ? ` &middot; as of ${esc(f.as_of_date)}` : '')
+      : '<span class="text-danger">no accounts found</span>';
+    return `<li class="list-group-item small"><strong>${esc(f.filename)}</strong> &mdash; ${detail}${problems}</li>`;
+  }
 
-      html += `<div class="border rounded p-3 mb-3" data-account-key="${acct.key}">
-        <div class="d-flex justify-content-between align-items-center mb-2">
-          <div>
-            <strong>${acct.account_name}</strong>
-            <span class="text-muted small">${acct.account_number_last4 ? '&middot; ...' + acct.account_number_last4 : ''}</span>
-            <span class="badge ${badgeClass} ms-2">${badgeText}</span>
-          </div>
+  function accountBlock(acct, ledgerAccounts) {
+    const badge = {
+      exact: ['bg-success', 'Auto-matched'],
+      institution_only: ['bg-warning text-dark', 'Likely match'],
+    }[acct.confidence] || ['bg-secondary', 'Please select'];
+    const options = '<option value="">Skip this account</option>' + ledgerAccounts.map(a =>
+      `<option value="${a.id}" ${a.id === acct.suggested_account_id ? 'selected' : ''}>${esc(a.name)}</option>`
+    ).join('');
+    const rows = acct.positions.map(p => `<tr>
+        <td class="fw-semibold">${esc(p.ticker)}</td>
+        <td class="small text-muted">${esc(p.description)}</td>
+        <td class="text-end">${Number(p.quantity).toLocaleString('en-US', {maximumFractionDigits: 4})}</td>
+        <td class="text-end">${p.price != null ? '$' + Number(p.price).toFixed(2) : '—'}</td>
+        <td class="text-end">${p.value != null ? money(p.value) : '—'}</td>
+      </tr>`).join('');
+    const table = acct.balance_only ? '' : `<table class="table table-sm mb-2">
+        <thead class="table-light"><tr><th>Ticker</th><th>Description</th><th class="text-end">Quantity</th><th class="text-end">Price</th><th class="text-end">Value</th></tr></thead>
+        <tbody>${rows}</tbody></table>`;
+    const mismatch = acct.total_discrepancy_warning
+      ? `<span class="text-warning ms-2">&#9888; differs from statement total (${money(acct.reported_total)})</span>`
+      : (acct.reported_total != null ? '<span class="text-success ms-2">&#10003; matches statement</span>' : '');
+    return `<div class="border rounded p-3 mb-3" data-account-key="${esc(acct.key)}">
+        <div class="mb-2">
+          <strong>${esc(acct.account_name)}</strong>
+          <span class="text-muted small">${acct.account_number_last4 ? '&middot; …' + esc(acct.account_number_last4) : ''}</span>
+          <span class="badge ${badge[0]} ms-2">${badge[1]}</span>
+          <div class="text-muted small">${esc(acct.filename)}</div>
         </div>
         <div class="mb-2">
           <label class="form-label small mb-1">Map to Ledger account</label>
           <select class="form-select form-select-sm acct-mapping-select" style="max-width:320px">${options}</select>
         </div>
-        <table class="table table-sm mb-2">
-          <thead class="table-light"><tr><th>Ticker</th><th>Description</th><th class="text-end">Quantity</th><th class="text-end">Price</th><th class="text-end">Value</th></tr></thead>
-          <tbody>${acct.positions.map(p => `<tr>
-            <td class="fw-semibold">${p.ticker}</td>
-            <td class="small text-muted">${p.description || ''}</td>
-            <td class="text-end">${Number(p.quantity).toLocaleString('en-US', {maximumFractionDigits: 4})}</td>
-            <td class="text-end">${p.price != null ? '$' + Number(p.price).toFixed(2) : '—'}</td>
-            <td class="text-end">${p.value != null ? '$' + Number(p.value).toLocaleString('en-US', {maximumFractionDigits: 2}) : '—'}</td>
-          </tr>`).join('')}</tbody>
-        </table>
-        <p class="small mb-0">Cash: $${Number(acct.cash_value).toLocaleString('en-US', {maximumFractionDigits: 2})}
-          &middot; Total: <strong>$${Number(acct.computed_total).toLocaleString('en-US', {maximumFractionDigits: 2})}</strong>
-          ${acct.total_discrepancy_warning ? '<span class="text-warning ms-2">&#9888; differs from statement total ($' + Number(acct.reported_total).toLocaleString('en-US', {maximumFractionDigits: 2}) + ')</span>' : ''}
-        </p>
+        ${table}
+        <p class="small mb-0">Cash: ${money(acct.cash_value)} &middot; Total: <strong>${money(acct.computed_total)}</strong>${mismatch}</p>
       </div>`;
-    });
+  }
 
+  function renderPreview(data) {
+    previewCard.classList.remove('d-none');
+    let html = '<ul class="list-group mb-3">' + data.files.map(fileSummary).join('') + '</ul>';
+    if (!data.accounts.length) {
+      previewBody.innerHTML = html + '<p class="text-muted mb-0">No accounts could be detected in these files.</p>';
+      return;
+    }
+    if (data.warnings.length) {
+      html += '<div class="alert alert-warning">' + data.warnings.map(w => `<div>${esc(w)}</div>`).join('') + '</div>';
+    }
+    html += `<div class="mb-3"><label class="form-label" for="importMonth">Month to update</label>
+      <input type="month" class="form-control" id="importMonth" style="max-width:200px" value="${esc(data.default_month)}"></div>`;
+    html += data.accounts.map(a => accountBlock(a, data.ledger_accounts)).join('');
     html += '<button type="button" class="btn btn-primary" id="confirmImportBtn">Import</button>' +
       '<div id="commitError" class="alert alert-danger mt-3 d-none"></div>' +
       '<div id="commitResult" class="alert alert-success mt-3 d-none"></div>';
-
     previewBody.innerHTML = html;
-    document.getElementById('confirmImportBtn').addEventListener('click', () => commitImport());
+    document.getElementById('confirmImportBtn').addEventListener('click', commitImport);
+  }
+
+  function duplicateTargets(mapping) {
+    const seen = {};
+    return Object.values(mapping).filter(id => id && (seen[id] = (seen[id] || 0) + 1) === 2);
   }
 
   function commitImport() {
@@ -447,34 +462,39 @@ function histStat(value, label, color) {
     document.querySelectorAll('[data-account-key]').forEach(el => {
       mapping[el.dataset.accountKey] = el.querySelector('.acct-mapping-select').value || null;
     });
-    const month = document.getElementById('importMonth').value;
+    if (duplicateTargets(mapping).length) {
+      commitErrorEl.textContent = 'The same Ledger account is selected for more than one statement account. Map each to a different account (or skip it).';
+      commitErrorEl.classList.remove('d-none');
+      return;
+    }
 
     btn.disabled = true;
     btn.textContent = 'Importing...';
-
-    const fd = new FormData();
-    fd.append('file', lastFile);
+    let imported = false;
+    const fd = filesForm(previewedFiles);
     fd.append('mapping', JSON.stringify(mapping));
-    fd.append('month', month);
-
-    fetch('/api/brokerage-import/commit', { method: 'POST', body: fd })
-      .then(r => r.json())
-      .then(data => {
-        if (!data.success) {
-          commitErrorEl.innerHTML = (data.errors || ['Unknown error']).map(e => '<div>' + e + '</div>').join('');
+    fd.append('month', document.getElementById('importMonth').value);
+    fetchJson('/api/brokerage-import/commit', {method: 'POST', body: fd})
+      .then(({body}) => {
+        if (!body.success) {
+          const errors = body.errors || [body.error || 'Unknown error'];
+          commitErrorEl.innerHTML = errors.map(e => `<div>${esc(e)}</div>`).join('');
           commitErrorEl.classList.remove('d-none');
           return;
         }
-        commitResultEl.innerHTML = `Imported: ${data.holdings_created} new, ${data.holdings_updated} updated, ` +
-          `${data.holdings_archived} archived holdings across ${data.accounts_updated} account(s). ` +
-          `<a href="/monthly-update/${data.month}">View month &rarr;</a>`;
+        imported = true;
+        const warn = body.warnings.length ? '<div class="small mt-1">' + body.warnings.map(esc).join('<br>') + '</div>' : '';
+        commitResultEl.innerHTML = `Imported: ${body.holdings_created} new, ${body.holdings_updated} updated, ` +
+          `${body.holdings_archived} archived holdings across ${body.accounts_updated} account(s). ` +
+          `<a href="/monthly-update/${esc(body.month)}">View month &rarr;</a>${warn}`;
         commitResultEl.classList.remove('d-none');
       })
-      .catch(() => {
-        commitErrorEl.textContent = 'Network error — please try again.';
-        commitErrorEl.classList.remove('d-none');
-      })
-      .finally(() => { btn.disabled = false; btn.textContent = 'Import'; });
+      .catch(e => { commitErrorEl.textContent = e.message; commitErrorEl.classList.remove('d-none'); })
+      .finally(() => {
+        // A second click would import the same statements again.
+        btn.disabled = imported;
+        btn.textContent = imported ? 'Imported' : 'Import';
+      });
   }
 })();
 </script>

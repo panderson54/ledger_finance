@@ -31,7 +31,7 @@ logger = logging.getLogger(__name__)
 
 @event.listens_for(Engine, "connect")
 def _set_sqlite_wal(dbapi_conn, _):
-    """Enable WAL mode for SQLite to support concurrent Gunicorn workers."""
+    """Enable WAL mode for SQLite to support concurrent uvicorn workers."""
     if isinstance(dbapi_conn, sqlite3.Connection):
         dbapi_conn.execute("PRAGMA journal_mode=WAL")
 
@@ -140,6 +140,8 @@ def create_app(config_name='development'):
     app.config['SECRET_KEY'] = os.getenv('SECRET_KEY', _DEV_KEY)
     app.config['SQLALCHEMY_DATABASE_URI'] = os.getenv('DATABASE_URL', default_db_url)
     app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
+    # Caps memory a single request can claim on the 512 MB host; statements and exports are a few MB.
+    app.config['MAX_CONTENT_LENGTH'] = 50 * 1024 * 1024
 
     # Configure logging
     _configure_logging(base_dir)

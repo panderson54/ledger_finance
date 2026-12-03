@@ -1,5 +1,32 @@
 # Ledger — Claude Instructions
 
+## Hosting: Render, 512 MB — design every change for it
+
+Production runs on Render's **512 MB** instance: `uvicorn asgi:app --workers 2`, SQLite
+on a persistent disk under `data/`. Measured Dec 2026 (uvicorn, 2 workers, idle): **~90 MB
+per worker** plus a 25 MB supervisor (~205 MB at rest), down from ~176 MB per worker
+before the MCP SDK and pandas moved to first use (Render had measured ~157 MB then, so
+expect its figures to be a little lower than these). A worker that has served `/mcp`
+grows to ~120 MB; the first CSV import loads pandas (+50 MB) and the first Claude call
+loads anthropic (+58 MB), and previewing four statement PDFs adds ~30 MB. A worker
+that has used everything still reaches ~260 MB, as before. Keep it that way:
+
+- **Never add a third worker**, and treat any new always-loaded dependency as a cost
+  to justify. Import heavy libraries (pandas, yfinance, pdfplumber, plotly, anthropic,
+  mcp) inside the function that needs them, never at module level in code every
+  request loads. `tests/test_mcp_http.py` checks that startup imports none of them.
+- **Workers are separate processes.** Nothing kept in process memory (dicts, caches,
+  job tables) is visible to the other worker, so the next request may not see it.
+  Keep requests stateless, or keep shared state in the database.
+- Process large inputs incrementally and drop what you don't need (e.g. pdfplumber
+  `page.close()` after each page) instead of holding whole documents in memory.
+- Request bodies are capped at 50 MB (`MAX_CONTENT_LENGTH` in `app/__init__.py`).
+- Requests can run for minutes on Render, so do slow work (a few seconds) inline.
+  Don't add background threads plus polling to dodge timeouts: that pattern was a
+  Raspberry Pi workaround and caused a cross-worker bug.
+- To check a change's memory, run the app as production does (uvicorn, 2 workers)
+  and compare each worker's `VmHWM` in `/proc/<pid>/status` before and after.
+
 ## Architecture & Code Quality Principles
 
 These rules apply to all new code and modifications in this codebase.
@@ -19,6 +46,7 @@ app/
   mcp_server.py         # MCP tools as plain functions + create_mcp_server(flask_app, allow_writes),
                         #   which runs each call in its own (read-only unless a write tool) app context
   mcp_http.py           # One ASGI app (asgi.py): /mcp behind a bearer token, else Flask;
+                        #   the MCP SDK loads on the first /mcp request, not at startup;
                         #   :write tokens reach the server that also has WRITE_TOOLS
   monthly_update_service.py # Start a month, month status, record balances + cash flow
   read_only_guard.py    # Rejects DB writes during agent requests and MCP tool calls
@@ -33,6 +61,12 @@ app/
     holdings.py, allocation.py, projections.py, income.py,
     import_export.py, settings.py, visualizations.py, auth.py,
     agent.py            # Bearer-token agent endpoints (/agent/whoami)
+  brokerage_import/           # Statement/positions import (one or many files per import)
+    pdf_tables.py             #   Pure layout engine: words -> lines -> header-anchored tables
+    pdf_parsing.py            #   Per-institution PDF parsers (Fidelity, Schwab, Wealthfront)
+    column_map.py             #   Per-institution header labels, holdings regions, cash rules
+    matching.py               #   Suggest a Ledger account for each detected account
+    service.py                #   Preview + commit (the only DB-writing module here)
   classification_service.py  # Ticker classification via Claude
   dividend_service.py         # Dividend data via Claude
   price_service.py            # yfinance price fetching

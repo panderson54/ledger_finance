@@ -312,8 +312,8 @@ dbImportBtn.addEventListener('click', async () => {
     try {
         const r = await fetch('/api/database/import', { method: 'POST', body: form });
         if (r.status === 413) {
-            // Rejected by the reverse proxy before reaching Ledger (nginx defaults to 1 MB).
-            showDbTransferAlert('File is too large for the web server — raise client_max_body_size in nginx.', 'danger');
+            // MAX_CONTENT_LENGTH in app/__init__.py, sized for the 512 MB host.
+            showDbTransferAlert('File is too large (50 MB limit).', 'danger');
             return;
         }
         const d = await r.json();
