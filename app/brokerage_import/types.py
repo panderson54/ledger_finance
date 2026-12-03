@@ -3,7 +3,7 @@ Shared parsed-data shapes produced by both the CSV parser (parsing.py) and the
 PDF parser (pdf_parsing.py). Nothing downstream of parsing (matching.py,
 service.py) cares which format produced a ParsedImport.
 """
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import date
 
 
@@ -32,9 +32,24 @@ class ParsedAccount:
 
 @dataclass
 class ParsedImport:
-    institution: str                    # 'fidelity' | 'schwab' | 'unknown'
+    institution: str                    # 'fidelity' | 'schwab' | 'schwab_bank' | 'wealthfront' | 'unknown'
     source_format: str                    # 'csv' | 'pdf'
     as_of_date: date | None = None
     accounts: list[ParsedAccount] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
+
+
+def parsed_import_to_dict(parsed: ParsedImport) -> dict:
+    data = asdict(parsed)
+    data['as_of_date'] = parsed.as_of_date.isoformat() if parsed.as_of_date else None
+    return data
+
+
+def parsed_import_from_dict(data: dict) -> ParsedImport:
+    accounts = [
+        ParsedAccount(**{**a, 'positions': [ParsedPosition(**p) for p in a['positions']]})
+        for a in data['accounts']
+    ]
+    as_of = date.fromisoformat(data['as_of_date']) if data.get('as_of_date') else None
+    return ParsedImport(**{**data, 'accounts': accounts, 'as_of_date': as_of})

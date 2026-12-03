@@ -1,53 +1,69 @@
 """
-Deterministic parser for Fidelity/Schwab brokerage monthly statement PDFs.
+Deterministic parser for Fidelity / Schwab / Schwab Bank / Wealthfront statement PDFs.
 
-Pure functions only — no DB/Flask imports — so this is unit-testable with
-fabricated statement fixtures. Produces the same ParsedImport shape as
-parsing.py (the CSV path); service.py doesn't care which format was used.
-
-Schwab and Fidelity statements are laid out very differently (see
-column_map.py for the verified specifics), so row reconstruction is
-institution-specific past a shared line-clustering/number-parsing core.
+Pure functions only (no DB/Flask). Produces the same ParsedImport shape as
+parsing.py (the CSV path). A statement may hold several accounts (Fidelity
+bundles brokerage, IRA, 529 and custodial accounts in one Investment Report);
+each becomes its own ParsedAccount for the user to map. Table reading is shared
+(pdf_tables.py); this module knows where each institution puts its accounts,
+holdings and totals (see column_map.py for the per-institution labels).
 """
+import calendar
 import io
 import logging
 import re
+from dataclasses import dataclass
+from datetime import date
 
 from app.brokerage_import.column_map import (
-    INSTITUTION_MARKERS, PDF_SECTION_HEADINGS, PDF_COLUMN_BANDS,
-    PDF_NUMERIC_FIELDS, PDF_COLLISION_FIELDS, SECTION_FINAL_MARKER, SECTION_CONTINUE_MARKERS,
-    FIDELITY_SUBSECTION_HEADINGS, CASH_TICKERS, CASH_DESCRIPTION_PATTERNS,
+    INSTITUTION_MARKERS, PDF_TABLE_SPECS, PDF_HOLDINGS_REGIONS, PDF_SECTION_KINDS,
+    CASH_TICKERS, CASH_DESCRIPTION_PATTERNS,
+)
+from app.brokerage_import.pdf_tables import (
+    Line, Table, Word, cluster_lines, number_at, parse_number, parse_tables, squash,
 )
 from app.brokerage_import.types import ParsedImport, ParsedAccount, ParsedPosition
 
 logger = logging.getLogger(__name__)
 
+# Tighter than pdfplumber's default (3): Schwab kerns words <3pt apart, which
+# otherwise merges "SCHWAB US AGGREGATE BOND" into one token.
+_WORD_X_TOLERANCE = 1.5
+
+_TICKER_RE = re.compile(r'^[A-Z][A-Z0-9.]{0,9}$')
 _TICKER_IN_PARENS_RE = re.compile(r'\(([A-Z][A-Z0-9.]{0,9})\)')
-# Fidelity account numbers: 2-4 alnum + 5-7 digits (e.g. X83-655756, 603-977090).
-_FIDELITY_ACCOUNT_NUMBER_RE = re.compile(r'\b([A-Z0-9]{2,4}-\d{5,7})\b')
-# Schwab brokerage account numbers: 4 digits + 4 digits (e.g. 3104-6426).
+_FIDELITY_ACCOUNT_HEADER_RE = re.compile(r'Account\s*#\s*([A-Z0-9]{2,4}-\d{5,7})')
 _SCHWAB_ACCOUNT_NUMBER_RE = re.compile(r'\b(\d{4}-\d{4})\b')
-# Schwab Bank account numbers: 10-14 unformatted digits (e.g. 440054642648).
+_SCHWAB_ACCOUNT_TITLE_RE = re.compile(r'^(.*?)\s*Account\s+of\b', re.MULTILINE)
 _SCHWAB_BANK_ACCOUNT_NUMBER_RE = re.compile(r'\b(\d{10,14})\b')
 _SCHWAB_BANK_ENDING_BALANCE_RE = re.compile(r'Ending Balance\s+\$?([\d,]+\.\d{2})', re.IGNORECASE)
-# Wealthfront account numbers: digit + letter + 4-8 alnum (e.g. 8W597901, 8W159VG4).
+_WEALTHFRONT_LABELLED_NUMBER_RE = re.compile(r'Wealthfront:\s*([0-9][A-Z0-9]{5,9})\b')
 _WEALTHFRONT_ACCOUNT_NUMBER_RE = re.compile(r'\b([0-9][A-Z][A-Z0-9]{4,8})\b')
-# Wealthfront position lines: description ticker qty $price(4dp) $value(2dp).
-_WEALTHFRONT_POSITION_RE = re.compile(
-    r'^(.*?)\s+([A-Z][A-Z0-9.]{1,9})\s+([\d,]+(?:\.\d+)?)\s+\$([\d,]+\.\d{4})\s+\$([\d,]+\.\d{2})\s*$'
-)
-_WEALTHFRONT_TOTAL_RE = re.compile(
-    r'Total\s+(?:Account\s+)?Value\s*\$?([\d,]+\.\d{2})', re.IGNORECASE
-)
+_WEALTHFRONT_PAGE_TITLE_RE = re.compile(r'\|\s*([^|]*?Account)\s*\|')
 _WEALTHFRONT_BALANCE_RE = re.compile(
-    r'(?:Total|Account|Ending)\s+(?:Account\s+)?(?:Balance|Value)\s*\$?([\d,]+\.\d{2})', re.IGNORECASE
+    r'(?:Ending|Total|Account)\s+(?:Account\s+)?(?:Balance|Value)\s*\$?([\d,]+\.\d{2})', re.IGNORECASE
 )
-_STATEMENT_PERIOD_RE = re.compile(
-    r'(January|February|March|April|May|June|July|August|September|October|November|December)'
-    r'\s*(\d{1,2})(?:-\d{1,2})?,?\s*(\d{4})',
-    re.IGNORECASE,
+_MONTHS = ('January|February|March|April|May|June|July|August|September|October|November|December')
+# "September 1-30, 2026", "September 1 - 30, 2026", "July 1, 2026 - September 30, 2026"
+_PERIOD_RANGE_RE = re.compile(
+    rf'({_MONTHS})\s+\d{{1,2}}(?:,\s*\d{{4}})?\s*-\s*(?:({_MONTHS})\s+)?\d{{1,2}},\s*(\d{{4}})', re.IGNORECASE,
 )
+_SINGLE_DATE_RE = re.compile(rf'({_MONTHS})\s*\d{{1,2}},?\s*(\d{{4}})', re.IGNORECASE)
 
+
+@dataclass
+class _Page:
+    index: int
+    lines: list[Line]
+
+    @property
+    def text(self) -> str:
+        return '\n'.join(line.text for line in self.lines)
+
+
+# ---------------------------------------------------------------------------
+# PDF loading
+# ---------------------------------------------------------------------------
 
 def _find_pdf_start(file_bytes: bytes) -> bytes:
     """Strip any bytes preceding the '%PDF-' header (observed upload-pipeline quirk)."""
@@ -58,78 +74,60 @@ def _find_pdf_start(file_bytes: bytes) -> bytes:
     return file_bytes[idx:]
 
 
-def _open_pdf_pdfminer(file_bytes: bytes):
-    """
-    Thin pdfplumber-compatible wrapper using pdfminer.six for platforms where
-    pdfplumber's pypdfium2 dependency cannot be built (e.g. armv6l Raspberry Pi).
-    Provides .pages[].extract_text() and .pages[].extract_words() only.
-    """
+def _pages_pdfplumber(pdfplumber, file_bytes: bytes) -> list[_Page]:
+    pages = []
+    with pdfplumber.open(io.BytesIO(file_bytes)) as pdf:
+        for i, page in enumerate(pdf.pages):
+            words = [Word(w['text'], w['x0'], w['x1'], w['top'])
+                     for w in page.extract_words(x_tolerance=_WORD_X_TOLERANCE) if w.get('upright', True)]
+            pages.append(_Page(i, cluster_lines(words, i, page.width)))
+    return pages
+
+
+def _pages_pdfminer(file_bytes: bytes) -> list[_Page]:
+    """Fallback for platforms where pdfplumber's pypdfium2 can't be built (armv6l Raspberry Pi)."""
     from pdfminer.high_level import extract_pages
-    from pdfminer.layout import LTTextBoxHorizontal, LTTextLine, LTChar
+    from pdfminer.layout import LTChar, LTTextBoxHorizontal, LTTextLine
 
-    class _Page:
-        def __init__(self, layout):
-            self._layout = layout
-            self._height = layout.height
-
-        def extract_text(self):
-            parts = []
-            for el in self._layout:
-                if isinstance(el, LTTextBoxHorizontal):
-                    parts.append(el.get_text().strip())
-            return '\n'.join(parts)
-
-        def extract_words(self):
-            words = []
-            page_height = self._height
-            for el in self._layout:
-                if not isinstance(el, LTTextBoxHorizontal):
+    pages = []
+    for i, layout in enumerate(extract_pages(io.BytesIO(file_bytes))):
+        words: list[Word] = []
+        for box in layout:
+            if not isinstance(box, LTTextBoxHorizontal):
+                continue
+            for line in box:
+                if not isinstance(line, LTTextLine):
                     continue
-                for line in el:
-                    if not isinstance(line, LTTextLine):
-                        continue
-                    # Convert pdfminer bottom-up y to pdfplumber top-down 'top'.
-                    line_top = page_height - line.y1
-                    buf: list[str] = []
-                    word_x0: float | None = None
-                    for char in line:
-                        if isinstance(char, LTChar):
-                            ch = char.get_text()
-                            if ch.strip():
-                                if word_x0 is None:
-                                    word_x0 = char.x0
-                                buf.append(ch)
-                            else:
-                                if buf:
-                                    words.append({'text': ''.join(buf), 'x0': word_x0, 'top': line_top})
-                                    buf = []
-                                    word_x0 = None
-                    if buf:
-                        words.append({'text': ''.join(buf), 'x0': word_x0, 'top': line_top})
-            return words
-
-    class _PDF:
-        def __init__(self, pages):
-            self.pages = pages
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            pass
-
-    pages = [_Page(layout) for layout in extract_pages(io.BytesIO(file_bytes))]
-    return _PDF(pages)
+                top = layout.height - line.y1  # pdfminer is bottom-up
+                buf, x0, x1 = [], None, None
+                # Inter-word gaps arrive as LTAnno (not LTChar) spaces: both kinds split words.
+                for item in list(line) + [None]:
+                    ch = item.get_text() if item is not None else ' '
+                    if isinstance(item, LTChar) and not item.upright:
+                        continue  # rotated margin text (e.g. Fidelity's vertical envelope id)
+                    if isinstance(item, LTChar) and ch.strip():
+                        x0 = item.x0 if x0 is None else x0
+                        x1 = item.x1
+                        buf.append(ch)
+                    elif not ch.strip() and buf:
+                        words.append(Word(''.join(buf), x0, x1, top))
+                        buf, x0, x1 = [], None, None
+        pages.append(_Page(i, cluster_lines(words, i, layout.width)))
+    return pages
 
 
-def _open_pdf(file_bytes: bytes):
+def _load_pages(file_bytes: bytes) -> list[_Page]:
     cleaned = _find_pdf_start(file_bytes)
     try:
         import pdfplumber
-        return pdfplumber.open(io.BytesIO(cleaned))
     except ImportError:
-        return _open_pdf_pdfminer(cleaned)
+        return _pages_pdfminer(cleaned)
+    return _pages_pdfplumber(pdfplumber, cleaned)
 
+
+# ---------------------------------------------------------------------------
+# Shared helpers
+# ---------------------------------------------------------------------------
 
 def sniff_institution(text: str) -> str:
     lowered = text.lower()
@@ -139,295 +137,133 @@ def sniff_institution(text: str) -> str:
     return 'unknown'
 
 
-def _parse_pdf_number(token: str) -> float | None:
-    t = (token or '').strip()
-    if not t:
-        return None
-    neg = t.startswith('(') and t.endswith(')')
-    t = t.strip('()')
-    t = t.replace('$', '').replace(',', '').replace('%', '')
-    if not t or t in ('-', '--'):
-        return None
-    try:
-        val = float(t)
-    except ValueError:
-        return None
-    return -val if neg else val
-
-
-def _cluster_lines(words: list[dict]) -> list[list[dict]]:
-    """Group words into text lines by rounded 'top' position, sorted left-to-right."""
-    buckets: dict[int, list[dict]] = {}
-    for w in words:
-        buckets.setdefault(round(w['top']), []).append(w)
-    return [sorted(buckets[top], key=lambda w: w['x0']) for top in sorted(buckets)]
-
-
-def _band_for_x(x0: float, bands: dict[str, tuple[float, float]]) -> str | None:
-    for field, (lo, hi) in bands.items():
-        if lo <= x0 < hi:
-            return field
-    return None
-
-
-class _OpenRow:
-    def __init__(self):
-        self.description_words: list[str] = []
-        self.symbol: str | None = None
-        self.ticker_from_desc: str | None = None
-        self.numeric: dict[str, float] = {}
-
-    def has_data(self) -> bool:
-        return bool(self.description_words) or bool(self.numeric) or self.symbol
-
-    def is_valid(self) -> bool:
-        # Most rows are anchored by quantity; bank-sweep-style balance rows
-        # (e.g. Schwab's "Charles Schwab Bank") have no quantity/price at all,
-        # just an ending balance — still valid if they carry a value.
-        return 'quantity' in self.numeric or 'value' in self.numeric
-
-
-def _reconstruct_rows(lines: list[list[dict]], bands: dict[str, tuple[float, float]],
-                       final_marker: str, continue_markers: list[str],
-                       has_symbol_band: bool, skip_headings: list[str] | None = None) -> list[_OpenRow]:
-    """
-    Shared state machine: group a section's text lines into per-position rows.
-    A line supplying a numeric field already filled on the open row signals a
-    new row (flush + start fresh). Text-only lines (description/ticker
-    continuations, yield notes) merge into the open row without flushing.
-
-    Stops entirely at the section's own closing "Total ..." line (final_marker)
-    so unrelated content further down the page is never swept in.
-    continue_markers flush the current row but keep processing (used for
-    Fidelity's Stock Funds / Bond Funds sub-groups within Mutual Funds).
-    """
-    rows: list[_OpenRow] = []
-    current = _OpenRow()
-    skip_headings_norm = {re.sub(r'\s+', '', h.lower()) for h in (skip_headings or [])}
-
-    def flush():
-        nonlocal current
-        if current.is_valid():
-            rows.append(current)
-        current = _OpenRow()
-
-    for line in lines:
-        line_text = ' '.join(w['text'] for w in line)
-        desc_band_text = ' '.join(
-            w['text'] for w in line if _band_for_x(w['x0'], bands) == 'description'
-        )
-
-        # Column-header row guard (Fidelity's 3-line header embeds "Jun 30, 2026"
-        # date fragments that would otherwise misparse as numeric column data).
-        if desc_band_text.strip().lower().startswith('description'):
-            continue
-
-        # Sub-grouping heading lines (e.g. Fidelity's "Stock Funds"/"Bond Funds"
-        # inside Mutual Funds) — pure labels, not row content.
-        if re.sub(r'\s+', '', line_text.strip().lower()) in skip_headings_norm:
-            continue
-
-        # Yield-note line ("-- 7-day yield: 3.29%") — informational only, skip.
-        if line_text.strip().startswith('--'):
-            continue
-
-        # Compare whitespace-insensitively — pdfplumber sometimes merges
-        # tightly-kerned multi-word phrases into a single token (observed on
-        # Schwab statements, e.g. "TotalCashandCashInvestments" as one word).
-        lowered_nospace = re.sub(r'\s+', '', line_text.strip().lower())
-        if lowered_nospace.startswith(re.sub(r'\s+', '', final_marker)):
-            flush()
-            break
-        if any(lowered_nospace.startswith(re.sub(r'\s+', '', marker)) for marker in continue_markers):
-            flush()
-            continue
-
-        # Section/subsection heading lines have no numeric-band content at all.
-        field_values: dict[str, float] = {}
-        symbol_val = None
-        for w in line:
-            band = _band_for_x(w['x0'], bands)
-            if band is None or band == 'description':
-                continue
-            if band == 'symbol':
-                symbol_val = w['text'].strip()
-                continue
-            if band in PDF_NUMERIC_FIELDS:
-                val = _parse_pdf_number(w['text'])
-                if val is not None:
-                    field_values[band] = val
-
-        ticker_match = _TICKER_IN_PARENS_RE.search(line_text)
-
-        if not field_values and not symbol_val and not ticker_match and not desc_band_text.strip():
-            continue  # pure heading/blank line
-
-        # Collision check: any field this line supplies is already filled -> new row.
-        collision = any(f in current.numeric for f in field_values if f in PDF_COLLISION_FIELDS) or (
-            has_symbol_band and symbol_val and current.symbol
-        )
-        if collision:
-            flush()
-
-        for f, v in field_values.items():
-            current.numeric.setdefault(f, v)
-        if symbol_val and not current.symbol:
-            current.symbol = symbol_val
-        if ticker_match and not current.ticker_from_desc:
-            current.ticker_from_desc = ticker_match.group(1)
-        if desc_band_text.strip():
-            # Strip the parenthetical ticker out of description text.
-            cleaned = _TICKER_IN_PARENS_RE.sub('', desc_band_text).strip()
-            if cleaned:
-                current.description_words.append(cleaned)
-
-    flush()
-    return rows
-
-
-def _rows_to_positions(rows: list[_OpenRow]) -> list[ParsedPosition]:
-    positions = []
-    for row in rows:
-        ticker = (row.symbol or row.ticker_from_desc or '').strip().upper()
-        if not ticker and row.numeric.get('value') is not None:
-            # Bank-sweep-style balance rows (e.g. Schwab's "Charles Schwab
-            # Bank") carry no ticker at all — treat as an unlabeled cash line.
-            ticker = 'CASH'
-        if not ticker:
-            continue
-        description = ' '.join(row.description_words).strip()
-        quantity = row.numeric.get('quantity')
-        price = row.numeric.get('price')
-        value = row.numeric.get('value')
-        if value is None and price is not None and quantity is not None:
-            value = round(quantity * price, 2)
-        is_cash = ticker in CASH_TICKERS or any(
-            re.search(pat, description.lower()) for pat in CASH_DESCRIPTION_PATTERNS
-        )
-        positions.append(ParsedPosition(
-            ticker=ticker, description=description, quantity=quantity or 0.0,
-            price=price, value=value, is_cash=is_cash,
-        ))
-    return positions
+def _last4(account_number: str | None) -> str | None:
+    digits = re.sub(r'[^0-9A-Za-z]', '', account_number or '')
+    return digits[-4:] if digits else None
 
 
 def _account_key(institution: str, account_name: str, account_number_last4: str | None) -> str:
     return f"{institution}:{account_name}:{account_number_last4 or ''}"
 
 
-def _extract_statement_period(text: str):
-    """Return the as-of date (last day of statement month) from a statement-period line."""
-    from datetime import date
-    import calendar
-    matches = _STATEMENT_PERIOD_RE.findall(text)
-    if not matches:
-        return None
-    month_name, _, year = matches[-1]
+def _end_of_month(year: int, month_name: str) -> date | None:
     try:
-        month_num = list(calendar.month_name).index(month_name.capitalize())
-        if month_num == 0:
-            month_num = list(calendar.month_abbr).index(month_name.capitalize()[:3])
-        year_num = int(year)
-        last_day = calendar.monthrange(year_num, month_num)[1]
-        return date(year_num, month_num, last_day)
-    except (ValueError, IndexError):
+        month = list(calendar.month_name).index(month_name.capitalize())
+    except ValueError:
         return None
+    return date(year, month, calendar.monthrange(year, month)[1])
 
 
-# ---------------------------------------------------------------------------
-# Schwab
-# ---------------------------------------------------------------------------
+def _extract_statement_period(text: str) -> date | None:
+    """Last day of the statement's closing month; prefers an explicit period range."""
+    m = _PERIOD_RANGE_RE.search(text)
+    if m:
+        return _end_of_month(int(m.group(3)), m.group(2) or m.group(1))
+    matches = _SINGLE_DATE_RE.findall(text)
+    if matches:
+        month_name, year = matches[-1]
+        return _end_of_month(int(year), month_name)
+    return None
 
-def _parse_schwab_pdf(pdf) -> ParsedImport:
-    result = ParsedImport(institution='schwab', source_format='pdf')
 
-    full_text = '\n'.join(page.extract_text() or '' for page in pdf.pages)
-    result.as_of_date = _extract_statement_period(full_text)
-
-    account_match = _SCHWAB_ACCOUNT_NUMBER_RE.search(pdf.pages[0].extract_text() or '')
-    account_number_full = account_match.group(1) if account_match else None
-    last4 = re.sub(r'\D', '', account_number_full)[-4:] if account_number_full else None
-
-    account = ParsedAccount(
-        key=_account_key('schwab', 'Schwab Account', last4),
-        institution='schwab', account_name='Schwab Account', account_number_last4=last4,
+def _statement_period(pages: list[_Page]) -> date | None:
+    return _extract_statement_period(pages[0].text) or _extract_statement_period(
+        '\n'.join(p.text for p in pages)
     )
 
-    bands_by_section = PDF_COLUMN_BANDS['schwab']
-    final_markers = SECTION_FINAL_MARKER['schwab']
-    headings = PDF_SECTION_HEADINGS['schwab']
 
-    for page in pdf.pages:
-        words = page.extract_words()
-        lines = _cluster_lines(words)
-        page_text = page.extract_text() or ''
+def _region_lines(lines: list[Line], institution: str) -> tuple[list[Line], list[Line]]:
+    """(lines inside the holdings region(s), the lines that closed each region)."""
+    start_re, end_re = (re.compile(p) for p in PDF_HOLDINGS_REGIONS[institution])
+    inside = False
+    body: list[Line] = []
+    closers: list[Line] = []
+    for line in lines:
+        key = squash(line.left_text)
+        if not inside:
+            inside = bool(start_re.match(key))
+        elif end_re.match(key):
+            inside = False
+            closers.append(line)
+        else:
+            body.append(line)
+    return body, closers
 
-        for section_key in ('cash', 'mutual_funds', 'etfs'):
-            heading = headings[section_key]
-            if heading.lower() not in page_text.lower():
+
+def _table_kind(table: Table, institution: str) -> str:
+    rules, fallback = PDF_SECTION_KINDS[institution]
+    for heading in reversed(table.heading_lines):
+        key = squash(heading)
+        for prefix, kind in rules:
+            if key.startswith(prefix):
+                return kind
+    return fallback
+
+
+def _is_cash_position(ticker: str | None, description: str) -> bool:
+    return (ticker or '') in CASH_TICKERS or any(
+        re.search(pat, description.lower()) for pat in CASH_DESCRIPTION_PATTERNS
+    )
+
+
+def _placeholder_ticker(description: str) -> str:
+    """Stable stand-in for funds with no ticker (529 portfolios); Holding.ticker is 20 chars."""
+    return re.sub(r'\s+', ' ', re.sub(r'[^A-Z0-9 ]', '', description.upper())).strip()[:20].strip()
+
+
+def _fill_account(account: ParsedAccount, tables: list[Table], institution: str) -> None:
+    """Turn table rows into positions / cash on the account, merging repeat tickers."""
+    by_ticker: dict[str, ParsedPosition] = {}
+    for table in tables:
+        kind = _table_kind(table, institution)
+        if kind == 'skip':
+            continue
+        for row in table.rows:
+            raw_description = ' '.join(row.description)
+            ticker = next((t.upper() for t in row.symbol if _TICKER_RE.match(t.upper())), None)
+            if ticker is None:
+                m = _TICKER_IN_PARENS_RE.search(raw_description)
+                ticker = m.group(1) if m else None
+            description = re.sub(r'\s+', ' ', _TICKER_IN_PARENS_RE.sub('', raw_description)).strip()
+
+            quantity = row.numbers.get('quantity')
+            price = row.numbers.get('price')
+            value = row.numbers.get('value')
+            if value is None and quantity is not None and price is not None:
+                value = round(quantity * price, 2)
+            if value is None:
                 continue
-            bands = bands_by_section.get(section_key)
-            if not bands:
+
+            if kind == 'cash' or _is_cash_position(ticker, description):
+                account.cash_total += value
                 continue
-            heading_top = next(
-                (min(w['top'] for w in line) for line in lines
-                 if heading.lower().replace(' ', '') in ''.join(w['text'] for w in line).lower().replace(' ', '')),
-                None,
+            ticker = ticker or _placeholder_ticker(description)
+            if not ticker:
+                continue
+            existing = by_ticker.get(ticker)
+            if existing:
+                existing.quantity += quantity or 0.0
+                existing.value = round((existing.value or 0.0) + value, 2)
+                continue
+            by_ticker[ticker] = ParsedPosition(
+                ticker=ticker, description=description, quantity=quantity or 0.0,
+                price=price, value=value,
             )
-            if heading_top is None:
-                continue
-            section_lines = [line for line in lines if min(w['top'] for w in line) > heading_top]
-            rows = _reconstruct_rows(section_lines, bands, final_markers[section_key], [],
-                                      has_symbol_band=True)
-            positions = _rows_to_positions(rows)
-            for p in positions:
-                if p.is_cash:
-                    account.cash_total += p.value or 0.0
-                else:
-                    account.positions.append(p)
-
-    # Best-effort reported total from the "Positions - Summary" Ending Value column.
-    try:
-        account.reported_total = _extract_schwab_reported_total(pdf)
-    except Exception as e:
-        logger.warning('Schwab PDF: could not extract reported total: %s', e)
-
-    account.computed_total = round(
-        sum((p.value or 0.0) for p in account.positions) + account.cash_total, 2
-    )
-    if not account.positions and not account.cash_total:
-        result.warnings.append('Could not find any recognized positions section in this PDF.')
-    else:
-        result.accounts.append(account)
-    return result
+    account.positions = list(by_ticker.values())
+    account.cash_total = round(account.cash_total, 2)
+    account.computed_total = round(sum(p.value or 0.0 for p in account.positions) + account.cash_total, 2)
 
 
-def _extract_schwab_reported_total(pdf) -> float | None:
-    for page in pdf.pages:
-        text = page.extract_text() or ''
-        if 'positions' not in text.lower() or 'summary' not in text.lower():
-            continue
-        words = page.extract_words()
-        lines = _cluster_lines(words)
-        heading_top = None
-        for line in lines:
-            joined = ''.join(w['text'] for w in line).lower()
-            if 'positions' in joined and 'summary' in joined:
-                heading_top = min(w['top'] for w in line)
-                break
-        if heading_top is None:
-            continue
-        # First data row after the heading with several dollar-shaped tokens.
-        for line in lines:
-            if min(w['top'] for w in line) <= heading_top:
-                continue
-            numeric_words = [w for w in line if _parse_pdf_number(w['text']) is not None]
-            if len(numeric_words) >= 2:
-                # "Ending Value as of" column sits around x0 470-520 in the sample.
-                candidates = [w for w in numeric_words if 460 <= w['x0'] < 530]
-                if candidates:
-                    return _parse_pdf_number(candidates[0]['text'])
-                break
+def _region_total(closers: list[Line], tables: list[Table]) -> float | None:
+    """The closing "Total Holdings"-style line's figure under the last table's value column."""
+    anchor = next((t.anchors['value'] for t in reversed(tables) if 'value' in t.anchors), None)
+    if anchor is None:
+        return None
+    for line in reversed(closers):
+        if line.squashed.startswith('total'):
+            value = number_at(line, anchor)
+            if value is not None:
+                return value
     return None
 
 
@@ -435,159 +271,124 @@ def _extract_schwab_reported_total(pdf) -> float | None:
 # Fidelity
 # ---------------------------------------------------------------------------
 
-def _discover_fidelity_accounts(pdf) -> list[dict]:
-    """Parse the 'Accounts Included in This Report' summary table (page 2 in the sample)."""
-    accounts = []
-    for page in pdf.pages:
-        text = page.extract_text() or ''
-        if 'accounts included in this report' not in text.lower():
+def _fidelity_account_name(page: _Page, account_number: str) -> str | None:
+    """The right-hand line under "Account # ..." (e.g. "JANE DOE - ROLLOVER IRA").
+
+    The left-hand page title ("Holdings") can fall between the two lines.
+    """
+    for i, line in enumerate(page.lines):
+        if account_number not in (w.text for w in line.words):
             continue
-        pending_name_lines: list[str] = []
-        for line in text.splitlines():
-            m = _FIDELITY_ACCOUNT_NUMBER_RE.search(line)
-            if not m:
-                stripped = line.strip()
-                # Accumulate non-numeric lines as potential account name fragments;
-                # reset on blank or value-only lines (dollar amounts, page refs).
-                if stripped and not re.match(r'^[\d\s,.$%-]+$', stripped):
-                    pending_name_lines.append(stripped)
-                else:
-                    pending_name_lines = []
-                continue
-            account_number = m.group(1)
-            name_part = line[:m.start()].strip()
-            # Strip a leading page-number token ("4 " or bare "11").
-            name_part = re.sub(r'^\d+\s*', '', name_part).strip()
-            # Name may appear on the preceding line when only a page number
-            # precedes the account number on this line (multi-account statements).
-            if not name_part and pending_name_lines:
-                name_part = pending_name_lines[-1]
-            if name_part:
-                accounts.append({'account_number': account_number, 'account_name': name_part})
-            pending_name_lines = []
-        break
-    return accounts
+        mid = line.page_width * 0.45
+        for below in page.lines[i + 1:i + 3]:
+            name = ' '.join(w.text for w in below.words if w.x0 >= mid).strip()
+            if name:
+                return name
+        return None
+    return None
 
 
-def _parse_fidelity_pdf(pdf) -> ParsedImport:
-    result = ParsedImport(institution='fidelity', source_format='pdf')
+def _parse_fidelity(pages: list[_Page]) -> ParsedImport:
+    result = ParsedImport(institution='fidelity', source_format='pdf', as_of_date=_statement_period(pages))
 
-    full_text = '\n'.join(page.extract_text() or '' for page in pdf.pages)
-    result.as_of_date = _extract_statement_period(full_text)
-
-    discovered = _discover_fidelity_accounts(pdf)
-    if not discovered:
-        # Single-account fallback: look for any "Account # ..." header.
-        m = _FIDELITY_ACCOUNT_NUMBER_RE.search(full_text)
+    pages_by_account: dict[str, list[_Page]] = {}
+    for page in pages:
+        m = _FIDELITY_ACCOUNT_HEADER_RE.search(page.text)
         if m:
-            discovered = [{'account_number': m.group(1), 'account_name': 'Fidelity Account'}]
-
-    if not discovered:
-        result.errors.append('Could not find any recognized positions section in this PDF.')
+            pages_by_account.setdefault(m.group(1), []).append(page)
+    if not pages_by_account:
+        result.errors.append('Could not find any accounts in this Fidelity statement.')
         return result
 
-    bands_by_section = PDF_COLUMN_BANDS['fidelity']
-    final_markers = SECTION_FINAL_MARKER['fidelity']
-    continue_markers_by_section = SECTION_CONTINUE_MARKERS.get('fidelity', {})
-    headings = PDF_SECTION_HEADINGS['fidelity']
-
-    for acct_info in discovered:
-        account_number = acct_info['account_number']
-        last4 = re.sub(r'\D', '', account_number)[-4:]
+    spec = PDF_TABLE_SPECS['fidelity']
+    for account_number, acct_pages in pages_by_account.items():
+        name = next(filter(None, (_fidelity_account_name(p, account_number) for p in acct_pages)),
+                    'Fidelity Account')
+        last4 = _last4(account_number)
         account = ParsedAccount(
-            key=_account_key('fidelity', acct_info['account_name'], last4),
-            institution='fidelity', account_name=acct_info['account_name'],
-            account_number_last4=last4,
+            key=_account_key('fidelity', name, last4), institution='fidelity',
+            account_name=name, account_number_last4=last4,
         )
-        header_marker = f'Account # {account_number}'
-
-        for page in pdf.pages:
-            page_text = page.extract_text() or ''
-            if header_marker not in page_text:
-                continue
-            words = page.extract_words()
-            lines = _cluster_lines(words)
-
-            for section_key in ('core', 'mutual_funds'):
-                heading = headings[section_key]
-                bands = bands_by_section.get(section_key)
-                if not bands:
-                    continue
-                heading_top = next(
-                    (min(w['top'] for w in line) for line in lines
-                     if heading.lower() == ''.join(w['text'] for w in line).lower().replace(' ', '')
-                     or heading.lower() in ' '.join(w['text'] for w in line).lower()),
-                    None,
-                )
-                if heading_top is None:
-                    continue
-                section_lines = [line for line in lines if min(w['top'] for w in line) > heading_top]
-                rows = _reconstruct_rows(
-                    section_lines, bands, final_markers[section_key],
-                    continue_markers_by_section.get(section_key, []), has_symbol_band=False,
-                    skip_headings=FIDELITY_SUBSECTION_HEADINGS.get(section_key, []),
-                )
-                positions = _rows_to_positions(rows)
-                for p in positions:
-                    if p.is_cash:
-                        account.cash_total += p.value or 0.0
-                    else:
-                        account.positions.append(p)
-
-            # "Total Holdings" row gives the account-level reported total.
-            reported = _extract_fidelity_total_holdings(lines)
-            if reported is not None:
-                account.reported_total = reported
-
-        account.computed_total = round(
-            sum((p.value or 0.0) for p in account.positions) + account.cash_total, 2
-        )
+        lines = [line for p in acct_pages for line in p.lines]
+        body, closers = _region_lines(lines, 'fidelity')
+        tables = parse_tables(body, spec)
+        _fill_account(account, tables, 'fidelity')
+        account.reported_total = _region_total(closers, tables)
+        if not account.positions and not account.cash_total:
+            result.warnings.append(f'No holdings found for {name} (…{last4}).')
         result.accounts.append(account)
-
-    if not any(a.positions or a.cash_total for a in result.accounts):
-        result.warnings.append('No holdings could be extracted from this file.')
     return result
 
 
-def _extract_fidelity_total_holdings(lines: list[list[dict]]) -> float | None:
-    for line in lines:
-        text = ' '.join(w['text'] for w in line).lower()
-        if not text.startswith('total holdings'):
-            continue
-        numeric_words = [w for w in line if _parse_pdf_number(w['text']) is not None]
-        if numeric_words:
-            return _parse_pdf_number(numeric_words[0]['text'])
+# ---------------------------------------------------------------------------
+# Schwab brokerage
+# ---------------------------------------------------------------------------
+
+def _schwab_reported_total(pages: list[_Page]) -> float | None:
+    """The "Ending Value" figure in the Positions - Summary strip."""
+    for page in pages:
+        lines = page.lines
+        for i, line in enumerate(lines):
+            if not line.squashed.startswith('positions-summary'):
+                continue
+            for j in range(i + 1, min(i + 4, len(lines))):
+                words = lines[j].words
+                for k, w in enumerate(words[:-1]):
+                    if w.text.lower() == 'ending' and words[k + 1].text.lower().startswith('value'):
+                        center = (w.x0 + words[k + 1].x1) / 2
+                        for below in lines[j + 1:j + 4]:
+                            for b in below.words:
+                                val = parse_number(b.text)
+                                if val is not None and abs((b.x0 + b.x1) / 2 - center) < 40:
+                                    return val
+            return None
     return None
+
+
+def _parse_schwab(pages: list[_Page]) -> ParsedImport:
+    result = ParsedImport(institution='schwab', source_format='pdf', as_of_date=_statement_period(pages))
+
+    first_page = pages[0].text
+    number_m = _SCHWAB_ACCOUNT_NUMBER_RE.search(first_page)
+    last4 = _last4(number_m.group(1)) if number_m else None
+    title_m = _SCHWAB_ACCOUNT_TITLE_RE.search(first_page)
+    title = re.sub(r'[^\w\s&-]', '', title_m.group(1)).strip() if title_m else ''
+    name = f'{title} Account' if title else 'Schwab Account'
+
+    account = ParsedAccount(
+        key=_account_key('schwab', name, last4), institution='schwab',
+        account_name=name, account_number_last4=last4,
+    )
+    tables = parse_tables([line for p in pages for line in p.lines], PDF_TABLE_SPECS['schwab'])
+    _fill_account(account, tables, 'schwab')
+    account.reported_total = _schwab_reported_total(pages)
+
+    if not account.positions and not account.cash_total:
+        result.warnings.append('Could not find any recognized positions section in this PDF.')
+    else:
+        result.accounts.append(account)
+    return result
 
 
 # ---------------------------------------------------------------------------
 # Schwab Bank
 # ---------------------------------------------------------------------------
 
-def _parse_schwab_bank_pdf(pdf) -> ParsedImport:
-    result = ParsedImport(institution='schwab_bank', source_format='pdf')
-
-    full_text = '\n'.join(page.extract_text() or '' for page in pdf.pages)
-    result.as_of_date = _extract_statement_period(full_text)
+def _parse_schwab_bank(pages: list[_Page]) -> ParsedImport:
+    result = ParsedImport(institution='schwab_bank', source_format='pdf', as_of_date=_statement_period(pages))
+    full_text = '\n'.join(p.text for p in pages)
 
     acct_m = _SCHWAB_BANK_ACCOUNT_NUMBER_RE.search(full_text)
-    account_number_full = acct_m.group(1) if acct_m else None
-    last4 = account_number_full[-4:] if account_number_full else None
-
+    last4 = acct_m.group(1)[-4:] if acct_m else None
     bal_m = _SCHWAB_BANK_ENDING_BALANCE_RE.search(full_text)
     balance = float(bal_m.group(1).replace(',', '')) if bal_m else 0.0
 
-    account = ParsedAccount(
-        key=_account_key('schwab_bank', 'Schwab Bank Investor Checking', last4),
-        institution='schwab_bank',
-        account_name='Schwab Bank Investor Checking',
-        account_number_last4=last4,
-        cash_total=balance,
-        computed_total=balance,
-        reported_total=balance,
-        balance_only=True,
-    )
-    result.accounts.append(account)
+    name = 'Schwab Bank Investor Checking'
+    result.accounts.append(ParsedAccount(
+        key=_account_key('schwab_bank', name, last4), institution='schwab_bank',
+        account_name=name, account_number_last4=last4,
+        cash_total=balance, computed_total=balance, reported_total=balance, balance_only=True,
+    ))
     return result
 
 
@@ -595,52 +396,49 @@ def _parse_schwab_bank_pdf(pdf) -> ParsedImport:
 # Wealthfront
 # ---------------------------------------------------------------------------
 
-def _parse_wealthfront_investment_pdf(pdf, full_text: str) -> ParsedImport:
-    result = ParsedImport(institution='wealthfront', source_format='pdf')
-    result.as_of_date = _extract_statement_period(full_text)
+def _wealthfront_last4(text: str) -> str | None:
+    m = _WEALTHFRONT_LABELLED_NUMBER_RE.search(text) or _WEALTHFRONT_ACCOUNT_NUMBER_RE.search(text)
+    return m.group(1)[-4:] if m else None
 
-    acct_m = _WEALTHFRONT_ACCOUNT_NUMBER_RE.search(full_text)
-    last4 = acct_m.group(1)[-4:] if acct_m else None
-    lower = full_text.lower()
-    if 'joint' in lower:
-        account_name = 'Wealthfront Joint Investment Account'
+
+def _parse_wealthfront(pages: list[_Page]) -> ParsedImport:
+    result = ParsedImport(institution='wealthfront', source_format='pdf', as_of_date=_statement_period(pages))
+    full_text = '\n'.join(p.text for p in pages)
+    first_page = pages[0].text
+    last4 = _wealthfront_last4(full_text)
+    is_joint = 'joint' in first_page.lower()
+
+    lines = [line for p in pages for line in p.lines]
+    body, closers = _region_lines(lines, 'wealthfront')
+    if not body:
+        # Cash accounts have no holdings section: just a balance.
+        name = 'Wealthfront Joint Cash Account' if is_joint else 'Wealthfront Cash Account'
+        bal_m = _WEALTHFRONT_BALANCE_RE.search(full_text)
+        balance = float(bal_m.group(1).replace(',', '')) if bal_m else 0.0
+        result.accounts.append(ParsedAccount(
+            key=_account_key('wealthfront', name, last4), institution='wealthfront',
+            account_name=name, account_number_last4=last4,
+            cash_total=balance, computed_total=balance, reported_total=balance, balance_only=True,
+        ))
+        return result
+
+    title_m = _WEALTHFRONT_PAGE_TITLE_RE.search(full_text)
+    if title_m:
+        name = f'Wealthfront {title_m.group(1).strip()}'
     else:
-        account_name = 'Wealthfront Individual Investment Account'
+        name = 'Wealthfront Joint Investment Account' if is_joint else 'Wealthfront Individual Investment Account'
 
     account = ParsedAccount(
-        key=_account_key('wealthfront', account_name, last4),
-        institution='wealthfront', account_name=account_name,
-        account_number_last4=last4,
+        key=_account_key('wealthfront', name, last4), institution='wealthfront',
+        account_name=name, account_number_last4=last4,
     )
+    tables = parse_tables(body, PDF_TABLE_SPECS['wealthfront'])
+    _fill_account(account, tables, 'wealthfront')
+    account.reported_total = _region_total(closers, tables)
+    if account.reported_total is None:
+        bal_m = _WEALTHFRONT_BALANCE_RE.search(first_page)
+        account.reported_total = float(bal_m.group(1).replace(',', '')) if bal_m else None
 
-    for line in full_text.splitlines():
-        m = _WEALTHFRONT_POSITION_RE.match(line.strip())
-        if not m:
-            continue
-        description, ticker, qty_str, price_str, value_str = m.groups()
-        ticker = ticker.upper()
-        quantity = float(qty_str.replace(',', ''))
-        price = float(price_str.replace(',', ''))
-        value = float(value_str.replace(',', ''))
-        is_cash = ticker in CASH_TICKERS or any(
-            re.search(pat, description.lower()) for pat in CASH_DESCRIPTION_PATTERNS
-        )
-        pos = ParsedPosition(
-            ticker=ticker, description=description.strip(),
-            quantity=quantity, price=price, value=value, is_cash=is_cash,
-        )
-        if is_cash:
-            account.cash_total += value
-        else:
-            account.positions.append(pos)
-
-    total_m = _WEALTHFRONT_TOTAL_RE.search(full_text)
-    if total_m:
-        account.reported_total = float(total_m.group(1).replace(',', ''))
-
-    account.computed_total = round(
-        sum((p.value or 0.0) for p in account.positions) + account.cash_total, 2
-    )
     if not account.positions and not account.cash_total:
         result.warnings.append('Could not find any positions in this Wealthfront statement.')
     else:
@@ -648,78 +446,47 @@ def _parse_wealthfront_investment_pdf(pdf, full_text: str) -> ParsedImport:
     return result
 
 
-def _parse_wealthfront_cash_pdf(pdf, full_text: str) -> ParsedImport:
-    result = ParsedImport(institution='wealthfront', source_format='pdf')
-    result.as_of_date = _extract_statement_period(full_text)
-
-    acct_m = _WEALTHFRONT_ACCOUNT_NUMBER_RE.search(full_text)
-    last4 = acct_m.group(1)[-4:] if acct_m else None
-    lower = full_text.lower()
-    if 'joint' in lower:
-        account_name = 'Wealthfront Joint Cash Account'
-    else:
-        account_name = 'Wealthfront Cash Account'
-
-    bal_m = _WEALTHFRONT_TOTAL_RE.search(full_text) or _WEALTHFRONT_BALANCE_RE.search(full_text)
-    balance = float(bal_m.group(1).replace(',', '')) if bal_m else 0.0
-
-    account = ParsedAccount(
-        key=_account_key('wealthfront', account_name, last4),
-        institution='wealthfront', account_name=account_name,
-        account_number_last4=last4,
-        cash_total=balance,
-        computed_total=balance,
-        reported_total=balance,
-        balance_only=True,
-    )
-    result.accounts.append(account)
-    return result
-
-
-def _parse_wealthfront_pdf(pdf) -> ParsedImport:
-    full_text = '\n'.join(page.extract_text() or '' for page in pdf.pages)
-    lower = full_text.lower()
-    if 'investment account' in lower or 'etfs' in lower or 'etf' in lower:
-        return _parse_wealthfront_investment_pdf(pdf, full_text)
-    return _parse_wealthfront_cash_pdf(pdf, full_text)
-
-
 # ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
 
+_PARSERS = {
+    'fidelity': _parse_fidelity,
+    'schwab': _parse_schwab,
+    'schwab_bank': _parse_schwab_bank,
+    'wealthfront': _parse_wealthfront,
+}
+
+
 def parse_positions_pdf(file_bytes: bytes) -> ParsedImport:
-    """
-    Parse a Fidelity/Schwab statement PDF into a ParsedImport.
-    Never raises — returns ParsedImport with errors populated on failure.
-    """
+    """Parse a statement PDF into a ParsedImport. Never raises: failures land in .errors."""
     try:
-        pdf = _open_pdf(file_bytes)
+        pages = _load_pages(file_bytes)
     except Exception as e:
         result = ParsedImport(institution='unknown', source_format='pdf')
         result.errors.append(f'Could not read this PDF file: {e}')
         return result
 
-    try:
-        with pdf:
-            first_page_text = pdf.pages[0].extract_text() or '' if pdf.pages else ''
-            institution = sniff_institution(first_page_text) or sniff_institution(
-                '\n'.join((p.extract_text() or '') for p in pdf.pages[:2])
-            )
-            if institution == 'schwab':
-                return _parse_schwab_pdf(pdf)
-            if institution == 'schwab_bank':
-                return _parse_schwab_bank_pdf(pdf)
-            if institution == 'fidelity':
-                return _parse_fidelity_pdf(pdf)
-            if institution == 'wealthfront':
-                return _parse_wealthfront_pdf(pdf)
+    if not pages:
+        result = ParsedImport(institution='unknown', source_format='pdf')
+        result.errors.append('This PDF has no pages.')
+        return result
 
+    try:
+        institution = sniff_institution(pages[0].text)
+        if institution == 'unknown':
+            institution = sniff_institution('\n'.join(p.text for p in pages[:2]))
+        parser = _PARSERS.get(institution)
+        if parser is None:
             result = ParsedImport(institution='unknown', source_format='pdf')
-            result.warnings.append(
-                'Could not confirm institution — statement layout not recognized.'
-            )
+            result.warnings.append('Could not confirm institution — statement layout not recognized.')
             return result
+        result = parser(pages)
+        logger.info(
+            'PDF parsed: institution=%s pages=%d accounts=%d positions=%d',
+            institution, len(pages), len(result.accounts), sum(len(a.positions) for a in result.accounts),
+        )
+        return result
     except Exception as e:
         logger.warning('PDF parsing failed: %s', e)
         result = ParsedImport(institution='unknown', source_format='pdf')

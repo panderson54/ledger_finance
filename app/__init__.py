@@ -140,6 +140,8 @@ def create_app(config_name='development'):
     app.config['SECRET_KEY'] = os.getenv('SECRET_KEY', _DEV_KEY)
     app.config['SQLALCHEMY_DATABASE_URI'] = os.getenv('DATABASE_URL', default_db_url)
     app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
+    # Shared by all server workers: preview jobs are polled/committed on whichever worker answers.
+    app.config['IMPORT_JOB_DIR'] = os.getenv('LEDGER_IMPORT_JOB_DIR', os.path.join(data_dir, 'import_jobs'))
 
     # Configure logging
     _configure_logging(base_dir)

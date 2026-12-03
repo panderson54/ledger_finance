@@ -18,10 +18,11 @@ from app.models import Account, AccountSnapshot, SpendingEntry, CalculatedMetric
 
 
 @pytest.fixture(scope="session")
-def app():
+def app(tmp_path_factory):
     application = create_app()
     application.config.update(
         TESTING=True,
+        IMPORT_JOB_DIR=str(tmp_path_factory.mktemp("import_jobs")),
         WTF_CSRF_ENABLED=False,
         SQLALCHEMY_DATABASE_URI="sqlite:///:memory:",
         SQLALCHEMY_ENGINE_OPTIONS={
