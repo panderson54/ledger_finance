@@ -3,13 +3,18 @@
 ## Hosting: Render, 512 MB — design every change for it
 
 Production runs on Render's **512 MB** instance: `uvicorn asgi:app --workers 2`, SQLite
-on a persistent disk under `data/`. Measured Dec 2026: ~157 MB per idle worker plus a
-24 MB supervisor (~340 MB at rest); previewing four statement PDFs peaks at ~185 MB
-per worker. Only ~120 MB of headroom remains, so:
+on a persistent disk under `data/`. Measured Dec 2026 (uvicorn, 2 workers, idle): **~90 MB
+per worker** plus a 25 MB supervisor (~205 MB at rest), down from ~176 MB per worker
+before the MCP SDK and pandas moved to first use (Render had measured ~157 MB then, so
+expect its figures to be a little lower than these). A worker that has served `/mcp`
+grows to ~120 MB; the first CSV import loads pandas (+50 MB) and the first Claude call
+loads anthropic (+58 MB), and previewing four statement PDFs adds ~30 MB. A worker
+that has used everything still reaches ~260 MB, as before. Keep it that way:
 
 - **Never add a third worker**, and treat any new always-loaded dependency as a cost
-  to justify. Import heavy libraries (pandas, yfinance, pdfplumber, plotly) inside
-  the function that needs them, never at module level in code every request loads.
+  to justify. Import heavy libraries (pandas, yfinance, pdfplumber, plotly, anthropic,
+  mcp) inside the function that needs them, never at module level in code every
+  request loads. `tests/test_mcp_http.py` checks that startup imports none of them.
 - **Workers are separate processes.** Nothing kept in process memory (dicts, caches,
   job tables) is visible to the other worker, so the next request may not see it.
   Keep requests stateless, or keep shared state in the database.
@@ -41,6 +46,7 @@ app/
   mcp_server.py         # MCP tools as plain functions + create_mcp_server(flask_app, allow_writes),
                         #   which runs each call in its own (read-only unless a write tool) app context
   mcp_http.py           # One ASGI app (asgi.py): /mcp behind a bearer token, else Flask;
+                        #   the MCP SDK loads on the first /mcp request, not at startup;
                         #   :write tokens reach the server that also has WRITE_TOOLS
   monthly_update_service.py # Start a month, month status, record balances + cash flow
   read_only_guard.py    # Rejects DB writes during agent requests and MCP tool calls

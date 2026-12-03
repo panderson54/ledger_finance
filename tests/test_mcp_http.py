@@ -1,7 +1,11 @@
+import subprocess
+import sys
+from pathlib import Path
+
 import pytest
 from starlette.testclient import TestClient
 
-from app import mcp_server, mcp_token_service
+from app import mcp_http, mcp_server, mcp_token_service
 from app.mcp_http import create_asgi_app
 
 TOKEN = 'ldmcp_test-token'
@@ -86,3 +90,51 @@ class TestMcpEndpoint:
         result = resp.json()['result']
         assert result['isError']
         assert 'No account 999' in result['content'][0]['text']
+
+
+class TestLazyMcpLoading:
+    @pytest.fixture
+    def build_calls(self, monkeypatch):
+        calls = []
+        real_build = mcp_http._build_mcp_servers
+
+        def counting_build(flask_app):
+            calls.append(flask_app)
+            return real_build(flask_app)
+
+        monkeypatch.setattr(mcp_http, '_build_mcp_servers', counting_build)
+        return calls
+
+    def test_builds_once_on_first_authorized_mcp_request(self, asgi_client, build_calls):
+        asgi_client.get('/login')
+        asgi_client.post('/mcp', json=_rpc('tools/list'))
+        assert build_calls == []
+
+        for headers in (MCP_HEADERS, {**MCP_HEADERS, 'Authorization': f'Bearer {WRITE_TOKEN}'}):
+            assert asgi_client.post('/mcp', json=_rpc('tools/list'), headers=headers).status_code == 200
+        assert len(build_calls) == 1
+
+    def test_failed_load_fails_mcp_requests_but_not_the_site(self, app, asgi_client, monkeypatch):
+        def broken_build(flask_app):
+            raise ImportError('no mcp')
+
+        monkeypatch.setattr(mcp_http, '_build_mcp_servers', broken_build)
+        with TestClient(create_asgi_app(app), raise_server_exceptions=False) as client:
+            assert client.post('/mcp', json=_rpc('tools/list'), headers=MCP_HEADERS).status_code == 500
+            assert client.get('/login').status_code == 200
+
+    def test_mcp_request_without_lifespan_raises(self, app, asgi_client):
+        client = TestClient(create_asgi_app(app))  # not entered as a context manager: no lifespan
+        with pytest.raises(RuntimeError, match='lifespan'):
+            client.post('/mcp', json=_rpc('tools/list'), headers=MCP_HEADERS)
+
+    def test_startup_does_not_import_heavy_libraries(self):
+        # A fresh interpreter: this test process has already imported all of them.
+        script = (
+            'import sys; from app import create_app; from app.mcp_http import create_asgi_app; '
+            'create_asgi_app(create_app()); '
+            "print(sorted(m for m in ('mcp', 'anthropic', 'pandas', 'yfinance', 'pdfplumber') if m in sys.modules))"
+        )
+        result = subprocess.run([sys.executable, '-c', script], capture_output=True, text=True,
+                                cwd=Path(__file__).resolve().parent.parent, check=True)
+        assert result.stdout.strip() == '[]'

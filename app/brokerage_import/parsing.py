@@ -9,8 +9,6 @@ import io
 import logging
 import re
 
-import pandas as pd
-
 from app.import_processor import _parse_currency
 from app.brokerage_import.column_map import (
     INSTITUTION_MARKERS, FIELD_CANDIDATES, MANDATORY_FIELDS, FOOTER_MARKERS,
@@ -129,6 +127,9 @@ def parse_positions_csv(file_text: str) -> ParsedImport:
 
     footer_idx = _locate_footer_start(lines, header_idx + 1)
     table_text = '\n'.join(lines[header_idx:footer_idx])
+
+    # Imported here so workers that never import a CSV don't carry pandas' memory.
+    import pandas as pd
 
     try:
         df = pd.read_csv(io.StringIO(table_text), header=0)

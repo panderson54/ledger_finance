@@ -334,12 +334,16 @@ start command, it must:
   of the filesystem is wiped on every deploy
 - set the environment variables listed in `docker-compose.yml`
 
-**Memory budget** (measured Dec 2026, uvicorn with 2 workers): about 157 MB per idle
-worker plus a 24 MB supervisor, so ~340 MB at rest. Previewing four statement PDFs at
-once peaks around 185 MB per worker (~395 MB total). That leaves roughly 120 MB of
-headroom: a third worker would not fit. pandas, yfinance and pdfplumber are imported
-on first use, so they cost nothing until a feature needs them. Each request body is
-capped at 50 MB (`MAX_CONTENT_LENGTH`).
+**Memory budget** (measured Dec 2026, uvicorn with 2 workers): about 90 MB per idle
+worker plus a 25 MB supervisor, so ~205 MB at rest (it was ~176 MB per worker before
+the MCP SDK and pandas moved to first use; Render then measured ~157 MB, so its figures
+run a little lower than these). Heavy libraries load only when a feature first needs
+them, and then stay loaded in that worker: the MCP SDK on the first `/mcp` request
+(+30 MB), pandas on the first CSV import (+50 MB), the Anthropic SDK on the first
+Claude call (+58 MB), plus ~30 MB to preview four statement PDFs at once. A worker
+that has done all of that ends up around 260 MB, about where it would have been
+before, so a third worker still would not fit. Each request body is capped at 50 MB
+(`MAX_CONTENT_LENGTH`).
 
 ---
 

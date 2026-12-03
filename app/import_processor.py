@@ -22,7 +22,7 @@ Both formats accept:
 import logging
 import re
 import json
-import pandas as pd
+import math
 from datetime import datetime, date
 
 logger = logging.getLogger(__name__)
@@ -59,7 +59,7 @@ CALCULATED_METRIC_MAP = {
 
 def _parse_currency(value):
     """Convert '$1,234,567' or '1234567' to float. Returns None on failure."""
-    if value is None or (isinstance(value, float) and pd.isna(value)):
+    if value is None or (isinstance(value, float) and math.isnan(value)):
         return None
     s = str(value).strip()
     if s in ('', '-', 'N/A', 'n/a'):
@@ -73,7 +73,7 @@ def _parse_currency(value):
 
 def _parse_percentage(value):
     """Convert '1.23%' or '1.23' to float. Returns None on failure."""
-    if value is None or (isinstance(value, float) and pd.isna(value)):
+    if value is None or (isinstance(value, float) and math.isnan(value)):
         return None
     s = str(value).strip().rstrip('%')
     if s in ('', '-', 'N/A', 'n/a'):
@@ -157,6 +157,9 @@ def _preprocess_csv(file_stream):
     """
     result = {'df': None, 'fmt': None, 'month_dates': {}, 'category_col': None,
               'errors': [], 'warnings': []}
+
+    # Imported here so workers that never import a CSV don't carry pandas' memory.
+    import pandas as pd
 
     try:
         result['df'] = pd.read_csv(file_stream, header=0)
