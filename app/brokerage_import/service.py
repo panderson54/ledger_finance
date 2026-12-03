@@ -155,7 +155,7 @@ def _validate_mapping(db, Account, batch, mapping: dict) -> tuple[list, list[str
                           f'({", ".join(names)}). Map each to a different Ledger account.')
     unknown = set(mapping) - {key for key, _, _ in batch}
     if unknown:
-        errors.append('The mapping refers to accounts that are not in this preview.')
+        errors.append('The files changed since they were analyzed. Click Analyze again, then Import.')
     return validated, errors
 
 
