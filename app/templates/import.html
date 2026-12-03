@@ -44,18 +44,25 @@
           <div class="card-header">Upload File</div>
           <div class="card-body">
             <div class="mb-3">
-              <label for="brokerageFile" class="form-label">Select one or more statements (PDF) or positions exports (CSV)</label>
+              <label for="brokerageFile" class="form-label">Add statements (PDF) or positions exports (CSV)</label>
               <input class="form-control" type="file" id="brokerageFile" accept=".csv,.pdf" multiple>
-              <div class="form-text">Pick every statement for the month at once: each account they contain gets its own row to map.</div>
+              <div class="form-text">Add files as many times as you like, from any folder: each one joins the queue below. Every account they contain gets its own row to map.</div>
             </div>
-            <button type="button" class="btn btn-primary" id="brokPreviewBtn">Preview</button>
-            <div id="brokPreviewError" class="alert alert-danger mt-3 d-none"></div>
+            <div id="brokQueue" class="mb-3 d-none">
+              <ul class="list-group mb-2" id="brokQueueList"></ul>
+              <div class="d-flex justify-content-between align-items-center small text-muted">
+                <span id="brokQueueSummary"></span>
+                <button type="button" class="btn btn-link btn-sm p-0" id="brokQueueClear">Clear queue</button>
+              </div>
+            </div>
+            <button type="button" class="btn btn-primary" id="brokAnalyzeBtn">Analyze</button>
+            <div id="brokAnalyzeError" class="alert alert-danger mt-3 d-none"></div>
           </div>
         </div>
 
-        <div class="card mt-3 d-none" id="brokPreviewCard">
-          <div class="card-header">Preview</div>
-          <div class="card-body" id="brokPreviewBody"></div>
+        <div class="card mt-3 d-none" id="brokAnalysisCard">
+          <div class="card-header">Analysis</div>
+          <div class="card-body" id="brokAnalysisBody"></div>
         </div>
       </div>
 
@@ -308,14 +315,22 @@ function histStat(value, label, color) {
 
 // ── Brokerage import ─────────────────────────────────────────────────────────
 (function () {
-  const fileInput   = document.getElementById('brokerageFile');
-  const previewBtn  = document.getElementById('brokPreviewBtn');
-  const errorEl     = document.getElementById('brokPreviewError');
-  const previewCard = document.getElementById('brokPreviewCard');
-  const previewBody = document.getElementById('brokPreviewBody');
+  const fileInput    = document.getElementById('brokerageFile');
+  const analyzeBtn   = document.getElementById('brokAnalyzeBtn');
+  const errorEl      = document.getElementById('brokAnalyzeError');
+  const analysisCard = document.getElementById('brokAnalysisCard');
+  const analysisBody = document.getElementById('brokAnalysisBody');
+  const queueEl      = document.getElementById('brokQueue');
+  const queueList    = document.getElementById('brokQueueList');
+  const queueSummary = document.getElementById('brokQueueSummary');
 
-  // Import re-sends exactly the files that were previewed: account keys depend on them.
-  let previewedFiles = [];
+  const MAX_FILES = 20;                    // MAX_FILES_PER_IMPORT in routes/brokerage_import.py
+  const MAX_BYTES = 50 * 1024 * 1024;      // MAX_CONTENT_LENGTH in app/__init__.py
+
+  // Files wait here until Analyze; picking more files adds to the queue instead of replacing it.
+  let queue = [];
+  // Import re-sends exactly the files that were analyzed, in the same order: account keys depend on it.
+  let analyzedFiles = [];
 
   // Statement text (fund names, account titles) is untrusted: never inject it as HTML.
   function esc(value) {
@@ -325,6 +340,10 @@ function histStat(value, label, color) {
 
   function money(n) {
     return '$' + Number(n).toLocaleString('en-US', {minimumFractionDigits: 2, maximumFractionDigits: 2});
+  }
+
+  function fileSize(bytes) {
+    return bytes < 1024 * 1024 ? Math.max(1, Math.round(bytes / 1024)) + ' KB' : (bytes / (1024 * 1024)).toFixed(1) + ' MB';
   }
 
   // A login redirect, CSRF failure or proxy timeout answers with HTML, not JSON: say what happened.
@@ -343,11 +362,6 @@ function histStat(value, label, color) {
     }), () => { throw new Error('Network error — check your connection and try again.'); });
   }
 
-  function resetBtn() {
-    previewBtn.disabled = false;
-    previewBtn.textContent = 'Preview';
-  }
-
   function showError(msg) {
     errorEl.textContent = msg;
     errorEl.classList.remove('d-none');
@@ -359,24 +373,82 @@ function histStat(value, label, color) {
     return fd;
   }
 
-  fileInput.addEventListener('change', () => previewCard.classList.add('d-none'));
+  function sameFile(a, b) {
+    return a.name === b.name && a.size === b.size && a.lastModified === b.lastModified;
+  }
 
-  previewBtn.addEventListener('click', function () {
-    if (!fileInput.files.length) { showError('Please select at least one file.'); return; }
+  // status: null (queued), 'analyzing', or the server's per-file summary after Analyze.
+  function renderQueue(statuses) {
+    queueEl.classList.toggle('d-none', !queue.length);
+    queueList.innerHTML = queue.map((f, i) => {
+      const status = statuses ? statuses[i] : null;
+      const label = status === 'analyzing' ? '<span class="text-muted">Analyzing…</span>'
+        : !status ? '<span class="text-muted">Queued</span>'
+        : status.account_count ? `<span class="text-success">&#10003; ${status.account_count} account${status.account_count === 1 ? '' : 's'}</span>`
+        : '<span class="text-danger">no accounts found</span>';
+      const remove = status === 'analyzing' ? ''
+        : `<button type="button" class="btn-close btn-sm ms-2" aria-label="Remove ${esc(f.name)}" data-queue-index="${i}"></button>`;
+      return `<li class="list-group-item d-flex justify-content-between align-items-center small">
+          <span class="text-truncate">${esc(f.name)} <span class="text-muted">&middot; ${fileSize(f.size)}</span></span>
+          <span class="d-flex align-items-center flex-shrink-0">${label}${remove}</span>
+        </li>`;
+    }).join('');
+    const total = queue.reduce((sum, f) => sum + f.size, 0);
+    queueSummary.textContent = `${queue.length} file${queue.length === 1 ? '' : 's'} queued · ${fileSize(total)}`;
+  }
+
+  // Any change to the queue makes the current analysis stale, so hide it rather than import the wrong files.
+  function queueChanged() {
+    analysisCard.classList.add('d-none');
     errorEl.classList.add('d-none');
-    previewCard.classList.add('d-none');
-    previewBtn.disabled = true;
-    previewBtn.textContent = 'Analyzing...';
-    const files = Array.from(fileInput.files);
+    renderQueue();
+  }
+
+  fileInput.addEventListener('change', () => {
+    const added = Array.from(fileInput.files).filter(f => !queue.some(q => sameFile(q, f)));
+    queue = queue.concat(added);
+    fileInput.value = '';  // lets the same file be picked again after it is removed
+    queueChanged();
+  });
+
+  queueList.addEventListener('click', e => {
+    const index = e.target.dataset.queueIndex;
+    if (index === undefined) return;
+    queue.splice(Number(index), 1);
+    queueChanged();
+  });
+
+  document.getElementById('brokQueueClear').addEventListener('click', () => {
+    queue = [];
+    queueChanged();
+  });
+
+  analyzeBtn.addEventListener('click', function () {
+    errorEl.classList.add('d-none');
+    if (!queue.length) { showError('Add at least one file to the queue.'); return; }
+    if (queue.length > MAX_FILES) { showError(`Analyze at most ${MAX_FILES} files at a time — remove some from the queue.`); return; }
+    if (queue.reduce((sum, f) => sum + f.size, 0) > MAX_BYTES) {
+      showError('The queued files are over 50 MB together — remove some and import them separately.');
+      return;
+    }
+    analysisCard.classList.add('d-none');
+    const files = queue.slice();
+    analyzeBtn.disabled = true;
+    analyzeBtn.textContent = `Analyzing ${files.length} file${files.length === 1 ? '' : 's'}...`;
+    renderQueue(files.map(() => 'analyzing'));
 
     fetchJson('/api/brokerage-import/preview', {method: 'POST', body: filesForm(files)})
       .then(({ok, body}) => {
         if (!ok) throw new Error(body.error || 'Could not process these files.');
-        previewedFiles = files;
-        renderPreview(body);
+        analyzedFiles = files;
+        renderQueue(body.files);
+        renderAnalysis(body);
       })
-      .catch(e => showError(e.message))
-      .finally(resetBtn);
+      .catch(e => { renderQueue(); showError(e.message); })
+      .finally(() => {
+        analyzeBtn.disabled = false;
+        analyzeBtn.textContent = 'Analyze';
+      });
   });
 
   function fileSummary(f) {
@@ -426,11 +498,11 @@ function histStat(value, label, color) {
       </div>`;
   }
 
-  function renderPreview(data) {
-    previewCard.classList.remove('d-none');
+  function renderAnalysis(data) {
+    analysisCard.classList.remove('d-none');
     let html = '<ul class="list-group mb-3">' + data.files.map(fileSummary).join('') + '</ul>';
     if (!data.accounts.length) {
-      previewBody.innerHTML = html + '<p class="text-muted mb-0">No accounts could be detected in these files.</p>';
+      analysisBody.innerHTML = html + '<p class="text-muted mb-0">No accounts could be detected in these files.</p>';
       return;
     }
     if (data.warnings.length) {
@@ -442,7 +514,7 @@ function histStat(value, label, color) {
     html += '<button type="button" class="btn btn-primary" id="confirmImportBtn">Import</button>' +
       '<div id="commitError" class="alert alert-danger mt-3 d-none"></div>' +
       '<div id="commitResult" class="alert alert-success mt-3 d-none"></div>';
-    previewBody.innerHTML = html;
+    analysisBody.innerHTML = html;
     document.getElementById('confirmImportBtn').addEventListener('click', commitImport);
   }
 
@@ -471,7 +543,7 @@ function histStat(value, label, color) {
     btn.disabled = true;
     btn.textContent = 'Importing...';
     let imported = false;
-    const fd = filesForm(previewedFiles);
+    const fd = filesForm(analyzedFiles);
     fd.append('mapping', JSON.stringify(mapping));
     fd.append('month', document.getElementById('importMonth').value);
     fetchJson('/api/brokerage-import/commit', {method: 'POST', body: fd})

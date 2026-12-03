@@ -146,6 +146,7 @@ class TestCommit:
         ira_key = _keys(client, TWO_FILES)[1]
         r = _commit(client, {ira_key: acct.id}, files=ONE_FILE)  # IRA file no longer sent
         assert r.status_code == 400
+        assert 'Analyze again' in r.get_json()['errors'][0]
         assert Holding.query.count() == 0
 
     def test_same_ledger_account_for_two_statement_accounts_returns_400(self, client, db):
